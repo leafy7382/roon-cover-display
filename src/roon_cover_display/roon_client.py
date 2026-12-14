@@ -565,7 +565,16 @@ class _ExtensionRoonWebSocket(RoonApiWebSocket):
 
     def on_message(self, w_socket: Any, message: Any = None) -> None:
         raw = w_socket if message is None else message
-        if self._extension_services is not None and isinstance(raw, (bytes, bytearray)):
+        # Upstream roonapi does `if not message: message = w_socket` (legacy v0.49
+        # websocket-client hack), which crashes with AttributeError when an empty
+        # frame (b"" / "") arrives. Ignore empty or non-payload frames cleanly.
+        if not raw:
+            return
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if not isinstance(raw, (bytes, bytearray)):
+            return
+        if self._extension_services is not None:
             try:
                 text = raw.decode("utf-8")
                 header_part, _, body_part = text.partition("\n\n")
@@ -596,7 +605,7 @@ class _ExtensionRoonWebSocket(RoonApiWebSocket):
             except Exception:
                 LOGGER.exception("Error handling Roon extension service message")
                 return
-        super().on_message(w_socket, message)
+        super().on_message(w_socket, raw)
 
 
 class _ExtensionRoonApi(RoonApi):

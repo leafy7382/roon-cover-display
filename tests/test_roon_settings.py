@@ -311,3 +311,15 @@ def test_extension_websocket_utf8_moo_framing_and_dispatch() -> None:
     assert f"Content-Length: {len(body_bytes)}" in header_text
     parsed_body = json.loads(body_bytes.decode("utf-8"))
     assert parsed_body["settings"]["values"]["zone_name"] == "書斎 DAC"
+
+
+def test_extension_websocket_ignores_empty_frames_without_crashing(caplog) -> None:
+    ws = _ExtensionRoonWebSocket("ws://127.0.0.1:9330/api", extension_services=None)
+    fake_app = object()
+
+    with caplog.at_level("ERROR"):
+        ws.on_message(fake_app, b"")
+        ws.on_message(fake_app, "")
+        ws.on_message(fake_app, None)
+
+    assert caplog.records == []
