@@ -1,0 +1,497 @@
+"""Playback-to-Chromecast orchestration controller with debounce, deduplication, and idle timeout."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from typing import Protocol
+
+from roon_cover_display.config import DisplayConfig, LifecycleConfig
+from roon_cover_display.models import PlaybackState, VisualFrameKey, ZoneSnapshot
+from roon_cover_display.renderer import render_now_playing
+
+LOGGER = logging.getLogger(__name__)
+
+
+class ImageFetcher(Protocol):
+    def fetch_image(self, image_key: str) -> bytes | None: ...
+
+
+class FramePublisher(Protocol):
+    def update_frame(self, jpeg_bytes: bytes) -> str: ...
+
+
+class CastTarget(Protocol):
+    def display_image(self, url: str, title: str = "Now Playing") -> None: ...
+    def quit_if_active(self) -> bool: ...
+
+
+RenderFn = Callable[[ZoneSnapshot, bytes | None, DisplayConfig], bytes]
+
+
+StatusCallback = Callable[[str, bool], None]
+
+
+class DisplayController:
+    """Single-worker state machine linking Roon zone updates to Chromecast frames."""
+
+    def __init__(
+        self,
+        *,
+        image_fetcher: ImageFetcher,
+        frame_publisher: FramePublisher,
+        cast_target: CastTarget,
+        display_config: DisplayConfig | None = None,
+        lifecycle_config: LifecycleConfig | None = None,
+        render_fn: RenderFn = render_now_playing,
+        clock: Callable[[], float] = time.monotonic,
+        enabled: bool = True,
+        on_status: StatusCallback | None = None,
+    ) -> None:
+        self._image_fetcher = image_fetcher
+        self._frame_publisher = frame_publisher
+        self._cast_target = cast_target
+        self._display_config = display_config or DisplayConfig()
+        self._lifecycle = lifecycle_config or LifecycleConfig()
+        self._render_fn = render_fn
+        self._clock = clock
+        self._enabled = enabled
+        self._on_status = on_status
+
+        self._cond = threading.Condition()
+        self._stop_requested = False
+        self._quit_on_stop = False
+        self._pending_snapshot: ZoneSnapshot | None = None
+        self._pending_deadline: float | None = None
+        self._idle_deadline: float | None = None
+        self._force_quit_requested = False
+
+        self._is_casting = False
+        self._last_cast_key: VisualFrameKey | None = None
+        self._last_playing_snapshot: ZoneSnapshot | None = None
+        self._last_snapshot: ZoneSnapshot | None = None
+        self._cover_cache: OrderedDict[str, bytes] = OrderedDict()
+
+        self._thread: threading.Thread | None = None
+
+    def _report_status(self, message: str, *, is_error: bool = False) -> None:
+        if self._on_status is not None:
+            try:
+                self._on_status(message, is_error)
+            except Exception as err:
+                LOGGER.debug("Status callback error: %s", err)
+
+    def _target_label(self) -> str:
+        is_configured = getattr(self._cast_target, "is_configured", True)
+        if not is_configured:
+            return "Preview Only"
+        return str(getattr(self._cast_target, "device_name", "Chromecast"))
+
+    def update_settings(
+        self,
+        *,
+        display_config: DisplayConfig | None = None,
+        lifecycle_config: LifecycleConfig | None = None,
+        enabled: bool | None = None,
+        force_refresh: bool = False,
+    ) -> None:
+        """Apply updated display/lifecycle/enabled settings live without restarting."""
+        now = self._clock()
+        should_refresh = force_refresh
+        became_disabled = False
+
+        with self._cond:
+            if display_config is not None and display_config != self._display_config:
+                self._display_config = display_config
+                should_refresh = True
+            if lifecycle_config is not None:
+                self._lifecycle = lifecycle_config
+            if enabled is not None and enabled != self._enabled:
+                self._enabled = enabled
+                if not enabled:
+                    became_disabled = True
+                    self._idle_deadline = None
+                    self._pending_snapshot = None
+                    self._pending_deadline = None
+                    self._force_quit_requested = True
+                else:
+                    should_refresh = True
+
+            if became_disabled:
+                self._cond.notify_all()
+            elif should_refresh and self._enabled:
+                self._last_cast_key = None
+                if self._last_snapshot is not None:
+                    self._pending_snapshot = self._last_snapshot
+                    self._pending_deadline = now
+                self._cond.notify_all()
+
+        if became_disabled:
+            self._report_status("Casting paused in Settings", is_error=False)
+
+    @property
+    def is_casting(self) -> bool:
+        with self._cond:
+            return self._is_casting
+
+    def start(self) -> None:
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_requested = False
+            self._quit_on_stop = False
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="display-controller",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, *, quit_active: bool = False) -> None:
+        with self._cond:
+            self._stop_requested = True
+            self._quit_on_stop = quit_active
+            self._cond.notify_all()
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout=5.0)
+        with self._cond:
+            self._thread = None
+
+    def on_zone_snapshot(self, snapshot: ZoneSnapshot) -> None:
+        """Enqueue a Roon zone snapshot without blocking the caller thread."""
+        now = self._clock()
+        with self._cond:
+            if self._stop_requested:
+                return
+            self._last_snapshot = snapshot
+            if not self._enabled:
+                return
+            # If playback resumed, cancel any armed idle timer immediately so it cannot
+            # fire during the debounce window.
+            if snapshot.state == PlaybackState.PLAYING:
+                self._idle_deadline = None
+            self._pending_snapshot = snapshot
+            self._pending_deadline = now + self._lifecycle.update_debounce_seconds
+            self._cond.notify_all()
+
+    def _get_cover_bytes(self, image_key: str | None) -> bytes | None:
+        if not image_key:
+            return None
+        cached = self._cover_cache.get(image_key)
+        if cached is not None:
+            self._cover_cache.move_to_end(image_key)
+            return cached
+
+        data = self._image_fetcher.fetch_image(image_key)
+        if data:
+            self._cover_cache[image_key] = data
+            self._cover_cache.move_to_end(image_key)
+            while len(self._cover_cache) > self._lifecycle.cover_cache_size:
+                self._cover_cache.popitem(last=False)
+        return data
+
+    def on_seek(
+        self,
+        zone_id: str,
+        seek_position: int | None,
+        length_seconds: int | None = None,
+    ) -> None:
+        """Forward live seek ticks over SSE when Web mode is actively displaying this zone."""
+        with self._cond:
+            if not self._enabled or not self._is_casting:
+                return
+            if self._display_config.cast_mode != "web":
+                return
+            active = self._last_playing_snapshot
+            if active is None or active.zone_id != zone_id:
+                return
+        publish_seek = getattr(self._frame_publisher, "publish_seek", None)
+        if callable(publish_seek):
+            publish_seek(seek_position, length_seconds)
+
+    def _render_and_cast_image(self, snapshot: ZoneSnapshot) -> None:
+        with self._cond:
+            display_cfg = self._display_config
+        image_key = snapshot.track.image_key if snapshot.track else None
+        cover_bytes = self._get_cover_bytes(image_key)
+        jpeg_bytes = self._render_fn(snapshot, cover_bytes, display_cfg)
+        frame_url = self._frame_publisher.update_frame(jpeg_bytes)
+        title = snapshot.track.title if snapshot.track and snapshot.track.title else "Now Playing"
+        self._cast_target.display_image(frame_url, title=title)
+
+    def _render_and_cast_web(self, snapshot: ZoneSnapshot) -> bool:
+        """Push partial JSON state over SSE and ensure DashCast is showing our web UI."""
+        publish_web_state = getattr(self._frame_publisher, "publish_web_state", None)
+        put_cover = getattr(self._frame_publisher, "put_cover", None)
+        ensure_web_display = getattr(self._cast_target, "ensure_web_display", None)
+        if not (callable(publish_web_state) and callable(ensure_web_display)):
+            return False
+
+        with self._cond:
+            display_cfg = self._display_config
+
+        track = snapshot.track
+        image_key = track.image_key if track else None
+        cover_url: str | None = None
+        if image_key and callable(put_cover):
+            cover_bytes = self._get_cover_bytes(image_key)
+            if cover_bytes:
+                cover_url = str(put_cover(image_key, cover_bytes))
+
+        payload = {
+            "state": str(snapshot.state),
+            "title": track.title if track and track.title else "Nothing Playing",
+            "artist": track.artist if track else "",
+            "album": track.album if track else "",
+            "zone_name": snapshot.zone_name,
+            "image_key": image_key if cover_url else None,
+            "cover_url": cover_url,
+            "seek_position": snapshot.seek_position,
+            "length_seconds": track.length_seconds if track else None,
+            "show_paused_badge": display_cfg.show_paused_badge,
+            "show_zone_name": display_cfg.show_zone_name,
+            "show_progress_bar": display_cfg.show_progress_bar,
+        }
+        web_url = str(publish_web_state(payload))
+        ensure_web_display(web_url)
+        return True
+
+    def _render_and_cast(self, snapshot: ZoneSnapshot) -> None:
+        with self._cond:
+            cast_mode = self._display_config.cast_mode
+
+        if cast_mode == "web":
+            try:
+                if self._render_and_cast_web(snapshot):
+                    return
+            except Exception as err:
+                LOGGER.warning(
+                    "Web/DashCast update failed (%s); falling back to Image (JPEG) mode",
+                    err,
+                )
+        self._render_and_cast_image(snapshot)
+
+    def _execute_idle_quit(self, *, report_ready: bool = True) -> None:
+        with self._cond:
+            self._idle_deadline = None
+            was_casting = self._is_casting
+            enabled = self._enabled
+        if not was_casting:
+            return
+        try:
+            self._cast_target.quit_if_active()
+        except Exception as err:
+            LOGGER.warning("Error quitting Chromecast after idle timeout: %s", err)
+        finally:
+            with self._cond:
+                self._is_casting = False
+                self._last_cast_key = None
+        if report_ready and enabled:
+            is_configured = getattr(self._cast_target, "is_configured", True)
+            if is_configured:
+                self._report_status(
+                    f"Ready — waiting for playback ({self._target_label()})",
+                    is_error=False,
+                )
+            else:
+                self._report_status(
+                    "Open Settings to choose a Chromecast device",
+                    is_error=False,
+                )
+
+    def _handle_snapshot(self, snapshot: ZoneSnapshot) -> None:
+        with self._cond:
+            if not self._enabled:
+                return
+            display_cfg = self._display_config
+            lifecycle_cfg = self._lifecycle
+
+        state = snapshot.state
+
+        if state == PlaybackState.LOADING:
+            LOGGER.debug("Ignoring transient 'loading' state for zone '%s'", snapshot.zone_name)
+            return
+
+        if state == PlaybackState.PLAYING:
+            key = snapshot.visual_key()
+            with self._cond:
+                self._idle_deadline = None
+                already_displayed = self._is_casting and self._last_cast_key == key
+            if already_displayed:
+                LOGGER.debug("Skipping unchanged playing frame: %s", key.title)
+                return
+
+            try:
+                self._render_and_cast(snapshot)
+            except Exception as err:
+                LOGGER.exception("Failed to render/cast playing frame: %s", err)
+                self._report_status(
+                    f"Cast error ({self._target_label()}): {err}",
+                    is_error=True,
+                )
+                return
+
+            with self._cond:
+                self._is_casting = True
+                self._last_cast_key = key
+                self._last_playing_snapshot = snapshot
+
+            title = snapshot.track.title if snapshot.track and snapshot.track.title else "Now Playing"
+            zone_part = f" ({snapshot.zone_name})" if snapshot.zone_name else ""
+            if getattr(self._cast_target, "is_configured", True):
+                self._report_status(
+                    f"Casting '{title}'{zone_part} → {self._target_label()}",
+                    is_error=False,
+                )
+            else:
+                self._report_status(
+                    f"Preview only: '{title}'{zone_part} — open Settings to select a Chromecast",
+                    is_error=False,
+                )
+            return
+
+        if state == PlaybackState.PAUSED:
+            with self._cond:
+                is_casting = self._is_casting
+                last_playing = self._last_playing_snapshot
+                last_key = self._last_cast_key
+                idle_armed = self._idle_deadline is not None
+
+            if not is_casting:
+                return
+
+            timeout = lifecycle_cfg.idle_timeout_seconds
+            if timeout <= 0:
+                self._execute_idle_quit()
+                return
+
+            # Preserve track info from the last playing snapshot if Roon omitted now_playing.
+            effective = snapshot
+            if effective.track is None and last_playing is not None:
+                effective = ZoneSnapshot(
+                    zone_id=effective.zone_id or last_playing.zone_id,
+                    zone_name=effective.zone_name or last_playing.zone_name,
+                    state=PlaybackState.PAUSED,
+                    track=last_playing.track,
+                )
+
+            if display_cfg.show_paused_badge or display_cfg.cast_mode == "web":
+                key = effective.visual_key()
+                if key != last_key:
+                    try:
+                        self._render_and_cast(effective)
+                        with self._cond:
+                            self._last_cast_key = key
+                    except Exception as err:
+                        LOGGER.warning("Failed to update paused state: %s", err)
+
+            if not idle_armed:
+                deadline = self._clock() + timeout
+                with self._cond:
+                    if self._is_casting and self._idle_deadline is None:
+                        self._idle_deadline = deadline
+                LOGGER.info(
+                    "Playback paused; will return Chromecast to ambient screen in %.1fs",
+                    timeout,
+                )
+                title = (
+                    effective.track.title
+                    if effective.track and effective.track.title
+                    else "Playback"
+                )
+                self._report_status(
+                    f"Paused '{title}' — returning to ambient in {timeout:g}s",
+                    is_error=False,
+                )
+            return
+
+        # STOPPED or UNKNOWN
+        with self._cond:
+            is_casting = self._is_casting
+            idle_armed = self._idle_deadline is not None
+
+        if not is_casting:
+            return
+
+        timeout = lifecycle_cfg.idle_timeout_seconds
+        if timeout <= 0:
+            self._execute_idle_quit()
+            return
+
+        if not idle_armed:
+            deadline = self._clock() + timeout
+            with self._cond:
+                if self._is_casting and self._idle_deadline is None:
+                    self._idle_deadline = deadline
+            LOGGER.info(
+                "Playback stopped; will return Chromecast to ambient screen in %.1fs",
+                timeout,
+            )
+            self._report_status(
+                f"Stopped — returning to ambient in {timeout:g}s",
+                is_error=False,
+            )
+
+    def _run_loop(self) -> None:
+        while True:
+            snapshot_to_process: ZoneSnapshot | None = None
+            should_idle_quit = False
+            force_quit = False
+
+            with self._cond:
+                while True:
+                    if self._stop_requested:
+                        quit_on_stop = self._quit_on_stop
+                        break
+
+                    if self._force_quit_requested:
+                        self._force_quit_requested = False
+                        force_quit = True
+                        quit_on_stop = False
+                        break
+
+                    now = self._clock()
+                    if (
+                        self._pending_snapshot is not None
+                        and self._pending_deadline is not None
+                        and now >= self._pending_deadline
+                    ):
+                        snapshot_to_process = self._pending_snapshot
+                        self._pending_snapshot = None
+                        self._pending_deadline = None
+                        quit_on_stop = False
+                        break
+
+                    if self._idle_deadline is not None and now >= self._idle_deadline:
+                        should_idle_quit = True
+                        self._idle_deadline = None
+                        quit_on_stop = False
+                        break
+
+                    deadlines = [
+                        d
+                        for d in (self._pending_deadline, self._idle_deadline)
+                        if d is not None
+                    ]
+                    if deadlines:
+                        wait_s = max(0.0, min(deadlines) - now)
+                        self._cond.wait(timeout=wait_s)
+                    else:
+                        self._cond.wait()
+
+                if self._stop_requested:
+                    break
+
+            if force_quit:
+                self._execute_idle_quit(report_ready=False)
+            elif snapshot_to_process is not None:
+                self._handle_snapshot(snapshot_to_process)
+            elif should_idle_quit:
+                self._execute_idle_quit()
+
+        if quit_on_stop:
+            self._execute_idle_quit(report_ready=False)

@@ -1,0 +1,43 @@
+# Copy this file to config.toml and edit for your local network.
+
+[roon]
+# Optional: display name of a specific Roon zone to monitor (case-insensitive).
+# Leave commented out (or set to "*") to automatically follow whichever zone is playing.
+# zone_name = "Living Room"
+# Optional: specify Roon Core host/port manually to skip UDP discovery
+# core_host = "192.168.1.10"
+# core_port = 9330
+# Where to persist the Roon Core ID and extension authorization token
+state_file = "~/.config/roon-cover-display/roon_state.json"
+
+[chromecast]
+# Provide friendly_name (mDNS discovery) and/or host (direct IP / known_hosts)
+friendly_name = "Living Room TV"
+# host = "192.168.1.50"
+port = 8009
+
+[display]
+# "web" = smooth DashCast HTML/SSE partial updates (cover art crossfades only on album change)
+# "image" = Pillow-rendered static JPEG cast via DefaultMediaReceiver
+cast_mode = "web"
+width = 1920
+height = 1080
+jpeg_quality = 92
+show_paused_badge = true
+show_zone_name = true
+show_progress_bar = true
+# Optional custom TTF/OTF font paths
+# font_bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+# font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+[server]
+bind_host = "0.0.0.0"
+port = 8765
+# Optional override if auto-detected LAN IP is not reachable by the Chromecast
+# advertise_host = "192.168.1.20"
+
+[lifecycle]
+# Seconds after playback pauses or stops before quitting Cast back to ambient mode (0 = immediate)
+idle_timeout_seconds = 60.0
+# Coalesce rapid track skips within this window before re-rendering and casting
+update_debounce_seconds = 0.4
