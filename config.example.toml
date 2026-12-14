@@ -26,6 +26,8 @@ jpeg_quality = 92
 show_paused_badge = true
 show_zone_name = true
 show_progress_bar = true
+# Show the minimal inline "Up Next" queue (next 2 tracks) below track info
+show_queue = false
 # Optional custom TTF/OTF font paths
 # font_bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 # font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"

@@ -7,6 +7,7 @@ import io
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from PIL import (
 )
 
 from roon_cover_display.config import DisplayConfig
-from roon_cover_display.models import PlaybackState, ZoneSnapshot
+from roon_cover_display.models import PlaybackState, QueueItem, ZoneSnapshot
 
 LOGGER = logging.getLogger(__name__)
 
@@ -665,10 +666,61 @@ def _get_or_build_base_canvas(
     return base.copy()
 
 
+def _format_duration(seconds: int | None) -> str:
+    if seconds is None or seconds <= 0:
+        return ""
+    s = int(seconds)
+    h = s // 3600
+    m = (s % 3600) // 60
+    r = s % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{r:02d}"
+    return f"{m}:{r:02d}"
+
+
+def _composite_mini_thumb(
+    canvas: Image.Image,
+    cover_bytes: bytes | None,
+    x: int,
+    y: int,
+    size: int,
+    *,
+    opacity: float = 1.0,
+) -> None:
+    radius = max(5, int(size * 0.14))
+    mask = _rounded_mask(size, radius)
+    cover = _decode_cover_image(cover_bytes)
+    if cover is not None:
+        art = ImageOps.fit(cover, (size, size), method=Image.Resampling.LANCZOS).convert(
+            "RGBA"
+        )
+    else:
+        art = _build_placeholder_cover(size)
+
+    card = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    card.paste(art, (0, 0), mask)
+    rim = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    ImageDraw.Draw(rim).rounded_rectangle(
+        (0, 0, size - 1, size - 1),
+        radius=radius,
+        outline=(255, 255, 255, 42),
+        width=1,
+    )
+    card = Image.alpha_composite(card, rim)
+    if opacity < 1.0:
+        alpha = card.getchannel("A").point(lambda a: int(a * opacity))
+        card.putalpha(alpha)
+    canvas.alpha_composite(card, (x, y))
+
+
 def render_now_playing(
     snapshot: ZoneSnapshot,
     cover_bytes: bytes | None,
     config: DisplayConfig | None = None,
+    *,
+    queue_items: Sequence[QueueItem] = (),
+    queue_covers: Mapping[str, bytes] | None = None,
+    queue_total_upcoming: int | None = None,
 ) -> bytes:
     """Render a full-screen Now Playing JPEG frame for Chromecast."""
     cfg = config or DisplayConfig()
@@ -693,11 +745,18 @@ def render_now_playing(
     artist = (track.artist if track else "").strip()
     album = (track.album if track else "").strip()
     is_paused = snapshot.state == PlaybackState.PAUSED
+    visible_queue = list(queue_items[:2]) if (cfg.show_queue and queue_items) else []
+    showing_queue = bool(visible_queue) and landscape
 
-    # Typography sizing with slight adjustment for very long titles
-    title_size = int((54 if len(title) > 36 else 64) * scale)
-    artist_size = int(40 * scale)
-    album_size = int(31 * scale)
+    # Typography sizing with slight adjustment for very long titles or inline queue
+    if showing_queue:
+        title_size = int((48 if len(title) > 36 else 56) * scale)
+        artist_size = int(35 * scale)
+        album_size = int(27 * scale)
+    else:
+        title_size = int((54 if len(title) > 36 else 64) * scale)
+        artist_size = int(40 * scale)
+        album_size = int(31 * scale)
 
     title_font = _get_font_pair(title_size, bold=True, config=cfg)
     artist_font = _get_font_pair(artist_size, bold=False, config=cfg)
@@ -708,7 +767,9 @@ def render_now_playing(
         _wrap_text(draw, artist, artist_font, text_w, max_lines=2) if artist else []
     )
     album_lines = (
-        _wrap_text(draw, album, album_font, text_w, max_lines=2) if album else []
+        _wrap_text(draw, album, album_font, text_w, max_lines=1 if showing_queue else 2)
+        if album
+        else []
     )
 
     title_lh = _line_height(title_font, 1.24)
@@ -716,9 +777,9 @@ def render_now_playing(
     album_lh = _line_height(album_font, 1.32)
 
     header_h = int((48 if (is_paused and cfg.show_paused_badge) else 32) * scale)
-    gap_after_header = int(30 * scale)
-    gap_after_title = int(26 * scale)
-    gap_after_artist = int(14 * scale)
+    gap_after_header = int((24 if showing_queue else 30) * scale)
+    gap_after_title = int((18 if showing_queue else 26) * scale)
+    gap_after_artist = int((10 if showing_queue else 14) * scale)
 
     block_h = header_h + gap_after_header + len(title_lines) * title_lh
     if artist_lines:
@@ -727,6 +788,15 @@ def render_now_playing(
         block_h += (gap_after_artist if artist_lines else gap_after_title) + (
             len(album_lines) * album_lh
         )
+
+    queue_block_h = 0
+    if showing_queue:
+        thumb_0 = max(36, int(68 * scale))
+        thumb_1 = max(32, int(58 * scale))
+        queue_block_h = int(28 * scale) + int(22 * scale) + int(36 * scale) + thumb_0
+        if len(visible_queue) > 1:
+            queue_block_h += int(18 * scale) + thumb_1
+        block_h += queue_block_h
 
     if landscape:
         cursor_y = max(int(height * 0.08), art_y + (art_size - block_h) // 2)
@@ -779,6 +849,100 @@ def render_now_playing(
     if album_lines:
         cursor_y += gap_after_artist if artist_lines else gap_after_title
         _draw_lines(album_lines, album_font, album_lh, (186, 196, 214, 198))
+
+    if showing_queue:
+        cursor_y += int(28 * scale)
+        div_overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        ImageDraw.Draw(div_overlay).line(
+            (text_x, cursor_y, text_x + text_w, cursor_y),
+            fill=(255, 255, 255, 38),
+            width=max(1, int(1.5 * scale)),
+        )
+        canvas.alpha_composite(div_overlay)
+        cursor_y += int(20 * scale)
+
+        q_hdr_font = _get_font_pair(int(20 * scale), bold=True, config=cfg)
+        q_meta_font = _get_font_pair(int(19 * scale), bold=False, config=cfg)
+        _draw_mixed_text(
+            draw, (text_x, cursor_y), "UP NEXT", q_hdr_font, (150, 202, 250, 220)
+        )
+        total_remaining = (
+            queue_total_upcoming
+            if queue_total_upcoming is not None
+            else max(snapshot.queue_items_remaining, len(queue_items))
+        )
+        more_count = max(0, total_remaining - len(visible_queue))
+        if more_count > 0:
+            more_label = f"+{more_count} more"
+            mw = _measure_text_width(draw, more_label, q_meta_font)
+            _draw_mixed_text(
+                draw,
+                (text_x + text_w - mw, cursor_y),
+                more_label,
+                q_meta_font,
+                (176, 188, 208, 165),
+            )
+        cursor_y += int(36 * scale)
+
+        q_covers = queue_covers or {}
+        for idx, q_item in enumerate(visible_queue):
+            is_primary = idx == 0
+            thumb_sz = max(36, int((68 if is_primary else 58) * scale))
+            fade = 1.0 if is_primary else 0.62
+            thumb_bytes = q_covers.get(q_item.image_key) if q_item.image_key else None
+            _composite_mini_thumb(
+                canvas, thumb_bytes, text_x, cursor_y, thumb_sz, opacity=fade
+            )
+
+            qt_font = _get_font_pair(
+                int((24 if is_primary else 22) * scale), bold=True, config=cfg
+            )
+            qa_font = _get_font_pair(
+                int((20 if is_primary else 19) * scale), bold=False, config=cfg
+            )
+            qd_font = _get_font_pair(int(19 * scale), bold=False, config=cfg)
+
+            dur_str = _format_duration(q_item.length_seconds)
+            dur_w = int(_measure_text_width(draw, dur_str, qd_font)) if dur_str else 0
+            qtx = text_x + thumb_sz + int(20 * scale)
+            qtw = max(80, text_w - thumb_sz - int(28 * scale) - dur_w)
+
+            q_title = q_item.title
+            if _measure_text_width(draw, q_title, qt_font) > qtw:
+                q_title = _truncate_line_with_ellipsis(draw, q_title, qt_font, qtw)
+            _draw_mixed_text(
+                draw,
+                (qtx, cursor_y + int((4 if is_primary else 2) * scale)),
+                q_title,
+                qt_font,
+                (246, 249, 255, int(244 * fade)),
+            )
+
+            if q_item.artist:
+                q_artist = q_item.artist
+                if _measure_text_width(draw, q_artist, qa_font) > qtw:
+                    q_artist = _truncate_line_with_ellipsis(draw, q_artist, qa_font, qtw)
+                _draw_mixed_text(
+                    draw,
+                    (qtx, cursor_y + int((35 if is_primary else 30) * scale)),
+                    q_artist,
+                    qa_font,
+                    (186, 198, 216, int(196 * fade)),
+                )
+
+            if dur_str:
+                _draw_mixed_text(
+                    draw,
+                    (
+                        text_x + text_w - dur_w,
+                        cursor_y + int((10 if is_primary else 6) * scale),
+                    ),
+                    dur_str,
+                    qd_font,
+                    (176, 188, 208, int(176 * fade)),
+                )
+
+            cursor_y += thumb_sz + int(18 * scale)
 
     out = io.BytesIO()
     canvas.convert("RGB").save(

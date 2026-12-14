@@ -426,3 +426,77 @@ def test_web_mode_partial_sse_updates_seek_sync_and_jpeg_fallback() -> None:
         assert render_calls == 1
     finally:
         ctrl.stop()
+
+
+def test_minimal_inline_queue_updates_only_when_enabled() -> None:
+    from roon_cover_display.models import QueueItem
+
+    class WebPublisher(FakeFramePublisher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.covers: dict[str, bytes] = {}
+            self.web_states: list[dict] = []
+
+        def put_cover(self, image_key: str, image_bytes: bytes) -> str:
+            self.covers[image_key] = image_bytes
+            return f"http://192.168.1.26:8765/cover/{image_key}.jpg"
+
+        def publish_web_state(self, state: dict) -> str:
+            self.web_states.append(state)
+            return "http://192.168.1.26:8765/"
+
+    class WebCastTarget(FakeCastTarget):
+        def ensure_web_display(self, url: str) -> None:
+            pass
+
+    fetcher = FakeImageFetcher({"main": b"MAIN", "q1": b"Q1", "q2": b"Q2"})
+    publisher = WebPublisher()
+    cast = WebCastTarget()
+    ctrl = DisplayController(
+        image_fetcher=fetcher,
+        frame_publisher=publisher,
+        cast_target=cast,
+        display_config=DisplayConfig(cast_mode="web", show_queue=False),
+        lifecycle_config=LifecycleConfig(
+            idle_timeout_seconds=1.0, update_debounce_seconds=0.01
+        ),
+    )
+    ctrl.start()
+    try:
+        snap = ZoneSnapshot(
+            "z1",
+            "Pixel 10",
+            PlaybackState.PLAYING,
+            TrackInfo("Main Track", "Artist", "Album", "main", length_seconds=300),
+            queue_items_remaining=5,
+        )
+        ctrl.on_zone_snapshot(snap)
+        _wait_until(lambda: len(publisher.web_states) == 1)
+        assert publisher.web_states[-1]["show_queue"] is False
+        assert publisher.web_states[-1]["queue_items"] == []
+
+        # Queue update arrives while show_queue=False -> cached, but no extra SSE broadcast
+        # Note: Roon's subscribe_queue includes the currently playing track as items[0]
+        q_items = [
+            QueueItem(0, "Main Track", "Artist", "Album", "main", 300),
+            QueueItem(1, "Next 1", "A1", "Alb1", "q1", 210),
+            QueueItem(2, "Next 2", "A2", "Alb2", "q2", 180),
+            QueueItem(3, "Next 3", "A3", "Alb3", None, 200),
+        ]
+        ctrl.on_queue("z1", q_items)
+        time.sleep(0.06)
+        assert len(publisher.web_states) == 1
+
+        # Enabling show_queue live strips current track[0], pushes Next 1 & Next 2, and '+2 more'
+        # (queue_items_remaining=5 includes current -> 4 upcoming -> 2 shown + 2 more)
+        ctrl.update_settings(display_config=DisplayConfig(cast_mode="web", show_queue=True))
+        _wait_until(lambda: len(publisher.web_states) == 2)
+        latest = publisher.web_states[-1]
+        assert latest["show_queue"] is True
+        assert len(latest["queue_items"]) == 2
+        assert latest["queue_items"][0]["title"] == "Next 1"
+        assert latest["queue_items"][0]["cover_url"] == "http://192.168.1.26:8765/cover/q1.jpg"
+        assert latest["queue_items"][1]["title"] == "Next 2"
+        assert latest["queue_more_count"] == 2
+    finally:
+        ctrl.stop()

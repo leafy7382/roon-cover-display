@@ -136,6 +136,7 @@ def test_build_settings_layout_validation_and_dynamic_widgets() -> None:
     assert "zone_name" in widgets
     assert "cast_mode" in widgets
     assert "show_progress_bar" in widgets
+    assert "show_queue" in widgets
     assert "resolution" not in widgets
     for w in widgets.values():
         if w["type"] == "dropdown":

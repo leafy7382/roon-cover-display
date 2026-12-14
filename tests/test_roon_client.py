@@ -405,3 +405,60 @@ def test_roon_monitor_refreshes_empty_or_partial_initial_zones(tmp_path: Path) -
     finally:
         monitor.close()
 
+
+def test_apply_queue_message_snapshot_and_incremental_changes() -> None:
+    from roon_cover_display.roon_client import apply_queue_message
+
+    initial = apply_queue_message(
+        [],
+        {
+            "items": [
+                {
+                    "queue_item_id": 10,
+                    "length": 310,
+                    "image_key": "k1",
+                    "three_line": {"line1": "Track A", "line2": "Artist A", "line3": "Album A"},
+                },
+                {
+                    "queue_item_id": 11,
+                    "length": 240,
+                    "image_key": "k2",
+                    "two_line": {"line1": "Track B", "line2": "Artist B"},
+                },
+            ]
+        },
+    )
+    assert [i.queue_item_id for i in initial] == [10, 11]
+    assert initial[0].title == "Track A"
+    assert initial[0].length_seconds == 310
+    assert initial[1].artist == "Artist B"
+
+    # Remove first item (track started playing) and insert a new track at index 1
+    patched = apply_queue_message(
+        initial,
+        {
+            "changes": [
+                {"operation": "remove", "index": 0, "count": 1},
+                {
+                    "operation": "insert",
+                    "index": 1,
+                    "items": [
+                        {
+                            "queue_item_id": 12,
+                            "length": 400,
+                            "image_key": "k3",
+                            "three_line": {
+                                "line1": "Track C",
+                                "line2": "Artist C",
+                                "line3": "Album C",
+                            },
+                        }
+                    ],
+                },
+            ]
+        },
+    )
+    assert [i.queue_item_id for i in patched] == [11, 12]
+    assert patched[1].title == "Track C"
+    assert patched[1].image_key == "k3"
+

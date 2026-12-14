@@ -96,6 +96,7 @@ class DisplayConfig(BaseModel):
     show_paused_badge: bool = True
     show_zone_name: bool = True
     show_progress_bar: bool = True
+    show_queue: bool = False
     font_bold: Path | None = None
     font_regular: Path | None = None
 
@@ -162,6 +163,7 @@ _ENV_MAP: dict[str, tuple[str, str]] = {
     "ROON_DISPLAY_SHOW_PAUSED_BADGE": ("display", "show_paused_badge"),
     "ROON_DISPLAY_SHOW_ZONE_NAME": ("display", "show_zone_name"),
     "ROON_DISPLAY_SHOW_PROGRESS_BAR": ("display", "show_progress_bar"),
+    "ROON_DISPLAY_SHOW_QUEUE": ("display", "show_queue"),
     "ROON_DISPLAY_FONT_BOLD": ("display", "font_bold"),
     "ROON_DISPLAY_FONT_REGULAR": ("display", "font_regular"),
     "ROON_DISPLAY_BIND_HOST": ("server", "bind_host"),

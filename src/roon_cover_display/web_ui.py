@@ -308,6 +308,153 @@ WEB_DISPLAY_HTML = """<!doctype html>
     color: rgba(198, 210, 228, 0.72);
   }
 
+  /* Tighter spacing when Minimal Inline Up Next queue is visible */
+  .info.has-queue .status-row {
+    margin-bottom: 1.9vmin;
+  }
+  .info.has-queue .title {
+    font-size: clamp(24px, 4.9vmin, 60px);
+  }
+  .info.has-queue .title.compact {
+    font-size: clamp(20px, 4.25vmin, 52px);
+  }
+  .info.has-queue .artist {
+    margin-top: 1.6vmin;
+    font-size: clamp(16px, 3.15vmin, 38px);
+  }
+  .info.has-queue .album {
+    margin-top: 0.85vmin;
+    font-size: clamp(14px, 2.45vmin, 30px);
+  }
+  .info.has-queue .progress-wrap {
+    margin-top: 2.4vmin;
+  }
+
+  /* Minimal Inline Up Next Queue (Mockup 3) */
+  .queue-section {
+    margin-top: 2.1vmin;
+    padding-top: 1.9vmin;
+    max-width: 92%;
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    transition: opacity 0.28s ease;
+  }
+
+  .queue-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 1.45vmin;
+  }
+
+  .queue-label {
+    font-size: clamp(12px, 1.85vmin, 22px);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: rgba(150, 202, 250, 0.88);
+  }
+
+  .queue-more {
+    font-size: clamp(12px, 1.75vmin, 20px);
+    color: rgba(176, 188, 208, 0.65);
+  }
+
+  .queue-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1.45vmin;
+    transition: opacity 0.22s ease;
+  }
+
+  .queue-list.swapping {
+    opacity: 0.15;
+  }
+
+  .queue-item {
+    display: flex;
+    align-items: center;
+    gap: 1.75vmin;
+    min-width: 0;
+  }
+
+  .queue-item.secondary {
+    opacity: 0.62;
+  }
+
+  .queue-thumb-wrap {
+    position: relative;
+    flex: 0 0 auto;
+    width: 6.2vmin;
+    height: 6.2vmin;
+    border-radius: 0.9vmin;
+    overflow: hidden;
+    background: #1d2232;
+    box-shadow: 0 0.6vmin 1.8vmin rgba(0, 0, 0, 0.42);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  .queue-item.secondary .queue-thumb-wrap {
+    width: 5.3vmin;
+    height: 5.3vmin;
+  }
+
+  .queue-thumb {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .queue-thumb-fallback {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 35% 30%, #2a3147 0%, #171b29 100%);
+  }
+
+  .queue-thumb-fallback svg {
+    width: 68%;
+    height: 68%;
+  }
+
+  .queue-meta {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .queue-title {
+    font-size: clamp(14px, 2.2vmin, 26px);
+    font-weight: 700;
+    line-height: 1.24;
+    color: rgba(246, 249, 255, 0.95);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .queue-item.secondary .queue-title {
+    font-size: clamp(13px, 2.0vmin, 24px);
+  }
+
+  .queue-artist {
+    margin-top: 0.25vmin;
+    font-size: clamp(12px, 1.82vmin, 21px);
+    line-height: 1.24;
+    color: rgba(186, 198, 216, 0.78);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .queue-dur {
+    flex: 0 0 auto;
+    font-size: clamp(12px, 1.75vmin, 20px);
+    font-variant-numeric: tabular-nums;
+    color: rgba(176, 188, 208, 0.72);
+    padding-left: 1.2vmin;
+  }
+
   @media (max-aspect-ratio: 5/4) {
     .stage {
       flex-direction: column;
@@ -323,10 +470,14 @@ WEB_DISPLAY_HTML = """<!doctype html>
     .status-row {
       justify-content: center;
     }
-    .progress-wrap {
+    .progress-wrap,
+    .queue-section {
       margin-left: auto;
       margin-right: auto;
       width: 100%;
+    }
+    .queue-meta {
+      text-align: left;
     }
   }
 </style>
@@ -380,6 +531,14 @@ WEB_DISPLAY_HTML = """<!doctype html>
           <span id="time-total">0:00</span>
         </div>
       </div>
+
+      <div id="queue-section" class="queue-section hidden">
+        <div class="queue-header">
+          <span class="queue-label">UP NEXT</span>
+          <span id="queue-more" class="queue-more hidden"></span>
+        </div>
+        <div id="queue-list" class="queue-list"></div>
+      </div>
     </section>
   </main>
 
@@ -400,11 +559,23 @@ WEB_DISPLAY_HTML = """<!doctype html>
   const progressFill = document.getElementById("progress-fill");
   const timeElapsedEl = document.getElementById("time-elapsed");
   const timeTotalEl = document.getElementById("time-total");
+  const infoSection = document.querySelector(".info");
+  const queueSection = document.getElementById("queue-section");
+  const queueMoreEl = document.getElementById("queue-more");
+  const queueListEl = document.getElementById("queue-list");
+
+  const MINI_VINYL_SVG =
+    '<div class="queue-thumb-fallback"><svg viewBox="0 0 100 100" fill="none">' +
+    '<circle cx="50" cy="50" r="38" fill="#12141d" stroke="#444c62" stroke-width="2.5"/>' +
+    '<circle cx="50" cy="50" r="14" fill="#546ca8"/>' +
+    '<circle cx="50" cy="50" r="3.5" fill="#12141d"/></svg></div>';
 
   let activeArtIdx = 0;
   let currentImageKey = "__unset__";
   let currentTextSig = "";
+  let currentQueueSig = "";
   let swapTimer = null;
+  let queueSwapTimer = null;
 
   let playbackState = "stopped";
   let seekSeconds = 0;
@@ -530,6 +701,96 @@ WEB_DISPLAY_HTML = """<!doctype html>
     }, 200);
   }
 
+  function buildQueueDom(items) {
+    queueListEl.textContent = "";
+    items.slice(0, 2).forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = idx === 0 ? "queue-item" : "queue-item secondary";
+
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "queue-thumb-wrap";
+      if (item.cover_url) {
+        const img = document.createElement("img");
+        img.className = "queue-thumb";
+        img.src = item.cover_url;
+        img.alt = "";
+        thumbWrap.appendChild(img);
+      } else {
+        thumbWrap.innerHTML = MINI_VINYL_SVG;
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "queue-meta";
+      const qTitle = document.createElement("div");
+      qTitle.className = "queue-title";
+      qTitle.textContent = item.title || "Unknown Track";
+      meta.appendChild(qTitle);
+
+      if (item.artist) {
+        const qArtist = document.createElement("div");
+        qArtist.className = "queue-artist";
+        qArtist.textContent = item.artist;
+        meta.appendChild(qArtist);
+      }
+
+      row.appendChild(thumbWrap);
+      row.appendChild(meta);
+
+      if (typeof item.length_seconds === "number" && item.length_seconds > 0) {
+        const dur = document.createElement("div");
+        dur.className = "queue-dur";
+        dur.textContent = formatTime(item.length_seconds);
+        row.appendChild(dur);
+      }
+
+      queueListEl.appendChild(row);
+    });
+  }
+
+  function updateQueue(state) {
+    const enabled = state.show_queue === true;
+    const items = Array.isArray(state.queue_items) ? state.queue_items.slice(0, 2) : [];
+    const more = typeof state.queue_more_count === "number" ? state.queue_more_count : 0;
+
+    if (!enabled || items.length === 0) {
+      queueSection.classList.add("hidden");
+      infoSection.classList.remove("has-queue");
+      currentQueueSig = "";
+      return;
+    }
+
+    infoSection.classList.add("has-queue");
+    queueSection.classList.remove("hidden");
+    if (more > 0) {
+      queueMoreEl.textContent = `+${more} more`;
+      queueMoreEl.classList.remove("hidden");
+    } else {
+      queueMoreEl.classList.add("hidden");
+    }
+
+    const sig = JSON.stringify(items);
+    if (sig === currentQueueSig) return;
+    const isInitial = currentQueueSig === "";
+    currentQueueSig = sig;
+
+    if (queueSwapTimer) {
+      clearTimeout(queueSwapTimer);
+      queueSwapTimer = null;
+    }
+
+    if (isInitial) {
+      buildQueueDom(items);
+      return;
+    }
+
+    queueListEl.classList.add("swapping");
+    queueSwapTimer = setTimeout(() => {
+      buildQueueDom(items);
+      queueListEl.classList.remove("swapping");
+      queueSwapTimer = null;
+    }, 180);
+  }
+
   function applyFullState(state) {
     if (!state || typeof state !== "object") return;
     playbackState = state.state || "stopped";
@@ -547,6 +808,7 @@ WEB_DISPLAY_HTML = """<!doctype html>
     updateArtworkIfAlbumChanged(state.image_key, state.cover_url);
     updateTextSmooth(state.title || "", state.artist || "", state.album || "");
     renderProgress();
+    updateQueue(state);
   }
 
   function applySeek(data) {

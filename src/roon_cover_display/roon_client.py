@@ -33,6 +33,7 @@ from roon_cover_display.config import RoonConfig
 from roon_cover_display.models import (
     DiscoveredRoonCore,
     PlaybackState,
+    QueueItem,
     TrackInfo,
     ZoneSnapshot,
 )
@@ -158,13 +159,120 @@ def parse_zone_snapshot(zone_id: str, zone_data: Mapping[str, Any]) -> ZoneSnaps
                 length_seconds=length_seconds,
             )
 
+    raw_remaining = zone_data.get("queue_items_remaining")
+    queue_items_remaining = (
+        max(0, int(raw_remaining))
+        if isinstance(raw_remaining, (int, float)) and not isinstance(raw_remaining, bool)
+        else 0
+    )
+
     return ZoneSnapshot(
         zone_id=str(zone_id),
         zone_name=display_name,
         state=state,
         track=track,
         seek_position=seek_position,
+        queue_items_remaining=queue_items_remaining,
     )
+
+
+def parse_queue_item(raw: Mapping[str, Any]) -> QueueItem | None:
+    """Parse a single Roon transport queue item dict into a QueueItem."""
+    if not isinstance(raw, Mapping):
+        return None
+    raw_id = raw.get("queue_item_id")
+    if not isinstance(raw_id, (int, float)) or isinstance(raw_id, bool):
+        return None
+
+    three_line = raw.get("three_line")
+    two_line = raw.get("two_line")
+    one_line = raw.get("one_line")
+
+    title = ""
+    artist = ""
+    album = ""
+    if isinstance(three_line, Mapping):
+        title = str(three_line.get("line1") or "").strip()
+        artist = str(three_line.get("line2") or "").strip()
+        album = str(three_line.get("line3") or "").strip()
+    elif isinstance(two_line, Mapping):
+        title = str(two_line.get("line1") or "").strip()
+        artist = str(two_line.get("line2") or "").strip()
+    elif isinstance(one_line, Mapping):
+        title = str(one_line.get("line1") or "").strip()
+
+    raw_image_key = raw.get("image_key")
+    image_key = str(raw_image_key).strip() if raw_image_key else None
+    if image_key == "":
+        image_key = None
+
+    raw_length = raw.get("length")
+    length_seconds = (
+        int(raw_length)
+        if isinstance(raw_length, (int, float)) and not isinstance(raw_length, bool)
+        else None
+    )
+
+    return QueueItem(
+        queue_item_id=int(raw_id),
+        title=title or "Unknown Track",
+        artist=artist,
+        album=album,
+        image_key=image_key,
+        length_seconds=length_seconds,
+    )
+
+
+def apply_queue_message(
+    current: Sequence[QueueItem], msg: Mapping[str, Any]
+) -> list[QueueItem]:
+    """Apply a Roon subscribe_queue payload ('items' full snapshot or 'changes' delta)."""
+    if not isinstance(msg, Mapping):
+        return list(current)
+
+    if isinstance(msg.get("items"), list):
+        parsed: list[QueueItem] = []
+        for raw in msg["items"]:
+            item = parse_queue_item(raw)
+            if item is not None:
+                parsed.append(item)
+        return parsed
+
+    changes = msg.get("changes")
+    if not isinstance(changes, list):
+        return list(current)
+
+    updated = list(current)
+    for change in changes:
+        if not isinstance(change, Mapping):
+            continue
+        op = str(change.get("operation") or "").strip().lower()
+        raw_idx = change.get("index")
+        if not isinstance(raw_idx, (int, float)) or isinstance(raw_idx, bool):
+            continue
+        idx = max(0, int(raw_idx))
+
+        if op == "remove":
+            raw_count = change.get("count")
+            count = (
+                max(0, int(raw_count))
+                if isinstance(raw_count, (int, float)) and not isinstance(raw_count, bool)
+                else 0
+            )
+            if idx < len(updated) and count > 0:
+                del updated[idx : idx + count]
+        elif op == "insert":
+            raw_items = change.get("items")
+            if isinstance(raw_items, list):
+                new_items = [
+                    parsed_item
+                    for raw in raw_items
+                    if (parsed_item := parse_queue_item(raw)) is not None
+                ]
+                insert_at = min(idx, len(updated))
+                updated[insert_at:insert_at] = new_items
+
+    return updated
 
 
 def find_zone_by_name(
@@ -573,6 +681,9 @@ class RoonMonitor:
         self._port: int | None = None
         self._active_zone_id: str | None = None
         self._on_snapshot: Callable[[ZoneSnapshot], None] | None = None
+        self._on_queue: Callable[[str, list[QueueItem]], None] | None = None
+        self._queue_zone_id: str | None = None
+        self._queue_items: list[QueueItem] = []
         self._known_zone_names: tuple[str, ...] = ()
         self._lock = threading.RLock()
         self._closed = False
@@ -770,6 +881,54 @@ class RoonMonitor:
         if on_snapshot is not None and self._roon is not None and not self._closed:
             self._emit_current(on_snapshot)
 
+    def _ensure_queue_subscription(self, zone_id: str | None) -> None:
+        """Keep a single subscribe_queue subscription aligned with the active zone."""
+        with self._lock:
+            on_queue = self._on_queue
+            prev_zone = self._queue_zone_id
+        if on_queue is None or self._roon is None or self._closed:
+            return
+
+        target_zid = zone_id or None
+        if target_zid == prev_zone:
+            return
+
+        roonsocket = getattr(self._roon, "_roonsocket", None)
+        if prev_zone is not None and roonsocket is not None:
+            try:
+                roonsocket.unsubscribe(SERVICE_TRANSPORT, "queue")
+            except Exception as err:
+                LOGGER.debug("Error unsubscribing previous queue: %s", err)
+
+        with self._lock:
+            self._queue_zone_id = target_zid
+            self._queue_items = []
+
+        if target_zid is None:
+            return
+
+        def _handle_queue_msg(body: Any) -> None:
+            if self._closed:
+                return
+            with self._lock:
+                if self._queue_zone_id != target_zid:
+                    return
+                self._queue_items = apply_queue_message(self._queue_items, body)
+                snapshot_items = list(self._queue_items)
+            on_queue(target_zid, snapshot_items)
+
+        if roonsocket is not None:
+            roonsocket.subscribe(
+                SERVICE_TRANSPORT,
+                "queue",
+                _handle_queue_msg,
+                {"zone_or_output_id": target_zid, "max_item_count": 10},
+            )
+        elif hasattr(self._roon, "register_queue_callback"):
+            self._roon.register_queue_callback(
+                _handle_queue_msg, zone_or_output_id=target_zid
+            )
+
     def _emit_current(
         self,
         on_snapshot: Callable[[ZoneSnapshot], None],
@@ -787,6 +946,7 @@ class RoonMonitor:
                 state=PlaybackState.STOPPED,
                 track=None,
             )
+        self._ensure_queue_subscription(snapshot.zone_id or None)
         on_snapshot(snapshot)
 
     def subscribe(
@@ -794,13 +954,17 @@ class RoonMonitor:
         on_snapshot: Callable[[ZoneSnapshot], None],
         *,
         on_seek: Callable[[str, int | None, int | None], None] | None = None,
+        on_queue: Callable[[str, list[QueueItem]], None] | None = None,
     ) -> None:
-        """Subscribe to zone state changes (and optional seek updates) from Roon Core."""
+        """Subscribe to zone state changes (plus optional seek and queue updates) from Roon Core."""
         if self._roon is None:
             raise RuntimeError("RoonMonitor is not connected.")
 
         with self._lock:
             self._on_snapshot = on_snapshot
+            self._on_queue = on_queue
+            self._queue_zone_id = None
+            self._queue_items = []
             self._known_zone_names = tuple(z.zone_name for z in self.list_zones())
 
         def _callback(event: str, changed_ids: list[str]) -> None:

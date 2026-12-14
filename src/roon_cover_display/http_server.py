@@ -124,6 +124,9 @@ class EventBroadcaster:
             "show_paused_badge": True,
             "show_zone_name": True,
             "show_progress_bar": True,
+            "show_queue": False,
+            "queue_items": [],
+            "queue_more_count": 0,
         }
         self._closed = False
 

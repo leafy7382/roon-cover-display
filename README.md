@@ -9,7 +9,7 @@ Display the now-playing album art, blurred backdrop, and track metadata from a R
 - **Two Cast modes (switchable live in Roon Settings)**:
   - **Web (Smooth)** *(default)*: Casts a self-contained HTML5/SSE display page via `DashCast` (`84912283`). Album cover art and blurred backdrop stay completely stationary across tracks on the same album while only the track title, artist, and paused pill crossfade smoothly in place—plus a live progress bar synced to Roon's `seek_position`. Crossfades artwork and backdrop smoothly when changing albums, and automatically falls back to Image mode if DashCast is unavailable.
   - **Image (JPEG)**: Pillow-rendered high-res (`1080p` / `4K`) JPEG frames via `DefaultMediaReceiver` (`CC1AD845`) with LRU base-canvas caching (`7.4×` faster at 1080p, `7.9×` faster at 4K on same-album track changes).
-- **Native Roon Extension Settings UI & Status**: Configure target Chromecast, Auto/pinned Roon zone, Cast Mode, Progress Bar / Resolution, Paused Badge, Zone Name, and Idle Timeout directly inside Roon Remote (**Settings → Extensions → Roon Cover Display → Settings**) with live hot-reload.
+- **Native Roon Extension Settings UI & Status**: Configure target Chromecast, Auto/pinned Roon zone, Cast Mode, Progress Bar / Resolution, Up Next Queue (`Off` / `Inline`), Paused Badge, Zone Name, and Idle Timeout directly inside Roon Remote (**Settings → Extensions → Roon Cover Display → Settings**) with live hot-reload.
 - **Automatic idle return to ambient mode**: Quits casting after a configurable pause/stop timeout, while checking that our receiver (`DefaultMediaReceiver` or `DashCast`) is still the active Chromecast app so other apps (Netflix, YouTube, Spotify, etc.) are never interrupted.
 - **Cross-platform background service installer**: Built-in `service install` command for both **Linux (`systemd --user`)** and **macOS (`launchd`)**, plus a multi-arch Linux Docker image.
 
@@ -117,7 +117,7 @@ Precedence: defaults < `config.toml` < `ROON_DISPLAY_*` env vars < CLI flags (wi
 - `ROON_DISPLAY_ROON_HOST`, `ROON_DISPLAY_ROON_PORT`, `ROON_DISPLAY_STATE_FILE`, `ROON_DISPLAY_SETTINGS_FILE`
 - `ROON_DISPLAY_CHROMECAST_NAME`, `ROON_DISPLAY_CHROMECAST_HOST`, `ROON_DISPLAY_CHROMECAST_PORT`
 - `ROON_DISPLAY_CAST_MODE`, `ROON_DISPLAY_WIDTH`, `ROON_DISPLAY_HEIGHT`, `ROON_DISPLAY_JPEG_QUALITY`
-- `ROON_DISPLAY_SHOW_PAUSED_BADGE`, `ROON_DISPLAY_SHOW_ZONE_NAME`, `ROON_DISPLAY_SHOW_PROGRESS_BAR`
+- `ROON_DISPLAY_SHOW_PAUSED_BADGE`, `ROON_DISPLAY_SHOW_ZONE_NAME`, `ROON_DISPLAY_SHOW_PROGRESS_BAR`, `ROON_DISPLAY_SHOW_QUEUE`
 - `ROON_DISPLAY_BIND_HOST`, `ROON_DISPLAY_PORT`, `ROON_DISPLAY_ADVERTISE_HOST`
 - `ROON_DISPLAY_IDLE_TIMEOUT`, `ROON_DISPLAY_DEBOUNCE`
 

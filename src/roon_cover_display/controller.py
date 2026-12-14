@@ -6,11 +6,16 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
-from typing import Protocol
+from collections.abc import Callable, Sequence
+from typing import Any, Protocol
 
 from roon_cover_display.config import DisplayConfig, LifecycleConfig
-from roon_cover_display.models import PlaybackState, VisualFrameKey, ZoneSnapshot
+from roon_cover_display.models import (
+    PlaybackState,
+    QueueItem,
+    VisualFrameKey,
+    ZoneSnapshot,
+)
 from roon_cover_display.renderer import render_now_playing
 
 LOGGER = logging.getLogger(__name__)
@@ -29,10 +34,49 @@ class CastTarget(Protocol):
     def quit_if_active(self) -> bool: ...
 
 
-RenderFn = Callable[[ZoneSnapshot, bytes | None, DisplayConfig], bytes]
+RenderFn = Callable[..., bytes]
 
 
 StatusCallback = Callable[[str, bool], None]
+
+
+def select_upcoming_queue_items(
+    snapshot: ZoneSnapshot, raw_queue: Sequence[QueueItem]
+) -> tuple[tuple[QueueItem, ...], int]:
+    """Strip the currently playing track from Roon's subscribe_queue list and compute '+N more'.
+
+    Roon's ``subscribe_queue`` includes the currently playing item as ``items[0]`` and
+    includes it in ``zone.queue_items_remaining``.
+    """
+    if not raw_queue:
+        return (), 0
+
+    items = list(raw_queue)
+    stripped_current = False
+    track = snapshot.track
+    if track is not None:
+        head = items[0]
+        same_title = head.title.strip().lower() == track.title.strip().lower()
+        same_art = (
+            head.image_key is None
+            or track.image_key is None
+            or head.image_key == track.image_key
+        )
+        same_len = (
+            head.length_seconds is None
+            or track.length_seconds is None
+            or head.length_seconds == track.length_seconds
+        )
+        if same_title and same_art and same_len:
+            items = items[1:]
+            stripped_current = True
+
+    if stripped_current:
+        total_upcoming = max(len(items), max(0, snapshot.queue_items_remaining - 1))
+    else:
+        total_upcoming = max(len(items), snapshot.queue_items_remaining)
+
+    return tuple(items), total_upcoming
 
 
 class DisplayController:
@@ -73,6 +117,7 @@ class DisplayController:
         self._last_cast_key: VisualFrameKey | None = None
         self._last_playing_snapshot: ZoneSnapshot | None = None
         self._last_snapshot: ZoneSnapshot | None = None
+        self._queue_by_zone: dict[str, tuple[QueueItem, ...]] = {}
         self._cover_cache: OrderedDict[str, bytes] = OrderedDict()
 
         self._thread: threading.Thread | None = None
@@ -213,12 +258,58 @@ class DisplayController:
         if callable(publish_seek):
             publish_seek(seek_position, length_seconds)
 
+    def on_queue(self, zone_id: str, items: Sequence[QueueItem]) -> None:
+        """Update cached upcoming queue items for zone_id without blocking caller."""
+        now = self._clock()
+        new_items = tuple(items)
+        with self._cond:
+            if self._stop_requested:
+                return
+            old_raw = self._queue_by_zone.get(zone_id, ())
+            self._queue_by_zone[zone_id] = new_items
+            if not self._enabled or not self._display_config.show_queue:
+                return
+            active = self._last_snapshot
+            if (
+                active is not None
+                and active.zone_id == zone_id
+                and active.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+                and new_items[:3] != old_raw[:3]
+            ):
+                self._pending_snapshot = active
+                self._pending_deadline = now + self._lifecycle.update_debounce_seconds
+                self._cond.notify_all()
+
+    def _upcoming_for_snapshot(
+        self, snapshot: ZoneSnapshot
+    ) -> tuple[tuple[QueueItem, ...], int]:
+        with self._cond:
+            raw = self._queue_by_zone.get(snapshot.zone_id, ())
+        return select_upcoming_queue_items(snapshot, raw)
+
     def _render_and_cast_image(self, snapshot: ZoneSnapshot) -> None:
         with self._cond:
             display_cfg = self._display_config
+        upcoming, total_upcoming = self._upcoming_for_snapshot(snapshot)
         image_key = snapshot.track.image_key if snapshot.track else None
         cover_bytes = self._get_cover_bytes(image_key)
-        jpeg_bytes = self._render_fn(snapshot, cover_bytes, display_cfg)
+        if display_cfg.show_queue and upcoming:
+            queue_covers: dict[str, bytes] = {}
+            for item in upcoming[:2]:
+                if item.image_key:
+                    q_bytes = self._get_cover_bytes(item.image_key)
+                    if q_bytes:
+                        queue_covers[item.image_key] = q_bytes
+            jpeg_bytes = self._render_fn(
+                snapshot,
+                cover_bytes,
+                display_cfg,
+                queue_items=upcoming,
+                queue_covers=queue_covers,
+                queue_total_upcoming=total_upcoming,
+            )
+        else:
+            jpeg_bytes = self._render_fn(snapshot, cover_bytes, display_cfg)
         frame_url = self._frame_publisher.update_frame(jpeg_bytes)
         title = snapshot.track.title if snapshot.track and snapshot.track.title else "Now Playing"
         self._cast_target.display_image(frame_url, title=title)
@@ -233,6 +324,7 @@ class DisplayController:
 
         with self._cond:
             display_cfg = self._display_config
+        upcoming, total_upcoming = self._upcoming_for_snapshot(snapshot)
 
         track = snapshot.track
         image_key = track.image_key if track else None
@@ -241,6 +333,28 @@ class DisplayController:
             cover_bytes = self._get_cover_bytes(image_key)
             if cover_bytes:
                 cover_url = str(put_cover(image_key, cover_bytes))
+
+        serialized_queue: list[dict[str, Any]] = []
+        queue_more_count = 0
+        if display_cfg.show_queue and upcoming:
+            for item in upcoming[:2]:
+                q_cover_url: str | None = None
+                if item.image_key and callable(put_cover):
+                    q_bytes = self._get_cover_bytes(item.image_key)
+                    if q_bytes:
+                        q_cover_url = str(put_cover(item.image_key, q_bytes))
+                serialized_queue.append(
+                    {
+                        "queue_item_id": item.queue_item_id,
+                        "title": item.title,
+                        "artist": item.artist,
+                        "album": item.album,
+                        "image_key": item.image_key,
+                        "cover_url": q_cover_url,
+                        "length_seconds": item.length_seconds,
+                    }
+                )
+            queue_more_count = max(0, total_upcoming - len(serialized_queue))
 
         payload = {
             "state": str(snapshot.state),
@@ -255,6 +369,9 @@ class DisplayController:
             "show_paused_badge": display_cfg.show_paused_badge,
             "show_zone_name": display_cfg.show_zone_name,
             "show_progress_bar": display_cfg.show_progress_bar,
+            "show_queue": display_cfg.show_queue,
+            "queue_items": serialized_queue,
+            "queue_more_count": queue_more_count,
         }
         web_url = str(publish_web_state(payload))
         ensure_web_display(web_url)
@@ -317,7 +434,10 @@ class DisplayController:
             return
 
         if state == PlaybackState.PLAYING:
-            key = snapshot.visual_key()
+            upcoming, _ = self._upcoming_for_snapshot(snapshot)
+            key = snapshot.visual_key(
+                queue_items=upcoming, include_queue=display_cfg.show_queue
+            )
             with self._cond:
                 self._idle_deadline = None
                 already_displayed = self._is_casting and self._last_cast_key == key
@@ -380,7 +500,10 @@ class DisplayController:
                 )
 
             if display_cfg.show_paused_badge or display_cfg.cast_mode == "web":
-                key = effective.visual_key()
+                upcoming, _ = self._upcoming_for_snapshot(effective)
+                key = effective.visual_key(
+                    queue_items=upcoming, include_queue=display_cfg.show_queue
+                )
                 if key != last_key:
                     try:
                         self._render_and_cast(effective)

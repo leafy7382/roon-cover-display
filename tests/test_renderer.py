@@ -179,3 +179,42 @@ def test_base_canvas_cache_reuses_artwork_across_tracks_on_same_album(monkeypatc
     render_now_playing(t3, cover_b, cfg)
     assert backdrop_calls == 2
 
+
+def test_render_minimal_inline_queue_option() -> None:
+    from roon_cover_display.models import QueueItem
+
+    cover = _make_sample_cover((190, 80, 60))
+    q_cover = _make_sample_cover((30, 80, 160))
+    snap = ZoneSnapshot(
+        zone_id="z1",
+        zone_name="Pixel 10",
+        state=PlaybackState.PLAYING,
+        track=TrackInfo("Cello Concerto: II. Adagio", "Jacqueline du Pré", "Dvořák"),
+        queue_items_remaining=14,
+    )
+    q_items = [
+        QueueItem(1, "III. Finale: Allegro moderato", "Jacqueline du Pré", "Dvořák", "qk1", 771),
+        QueueItem(2, "夜に駆ける — Blue in Green", "Miles Davis", "Kind of Blue", "qk2", 337),
+    ]
+
+    without_q = _decode_jpeg(
+        render_now_playing(
+            snap,
+            cover,
+            DisplayConfig(width=1280, height=720, show_queue=False),
+            queue_items=q_items,
+            queue_covers={"qk1": cover, "qk2": q_cover},
+        )
+    )
+    with_q = _decode_jpeg(
+        render_now_playing(
+            snap,
+            cover,
+            DisplayConfig(width=1280, height=720, show_queue=True),
+            queue_items=q_items,
+            queue_covers={"qk1": cover, "qk2": q_cover},
+        )
+    )
+    assert with_q.size == (1280, 720)
+    assert ImageChops.difference(without_q, with_q).getbbox() is not None
+

@@ -9,7 +9,7 @@
 - **兩種投放模式（可在 Roon 設定中即時切換）**：
   - **Web (Smooth)** *（預設）*：透過 `DashCast`（`84912283`）投放內建 HTML5／SSE 顯示頁面。同一張專輯切換曲目時，專輯封面與模糊背景完全不會閃爍或重新載入，僅平滑淡入淡出更新曲名、演出者與暫停標示，並內建與 Roon `seek_position` 同步的即時進度條。切換不同專輯時會平滑交叉淡化封面與背景；若裝置不支援 DashCast 則自動退回 Image 模式。
   - **Image (JPEG)**：透過 Pillow 算繪高解析度（`1080p` / `4K`）JPEG 畫面，使用 Chromecast 內建的 `DefaultMediaReceiver`（`CC1AD845`）投放，並具備 LRU 基底畫布快取（同專輯換曲時 1080p 提速 `7.4×`、4K 提速 `7.9×`）。
-- **原生 Roon 擴充套件設定介面與即時狀態**：直接在 Roon Remote App（**設定 → 擴充功能 → Roon Cover Display → 設定**）選擇目標 Chromecast、自動追蹤或指定播放區域、投放模式、進度條／解析度、暫停標示、播放區域名稱與閒置逾時，儲存後不需重啟即刻生效。
+- **原生 Roon 擴充套件設定介面與即時狀態**：直接在 Roon Remote App（**設定 → 擴充功能 → Roon Cover Display → 設定**）選擇目標 Chromecast、自動追蹤或指定播放區域、投放模式、進度條／解析度、待播清單（`Off` / `Inline`）、暫停標示、播放區域名稱與閒置逾時，儲存後不需重啟即刻生效。
 - **播放停止／暫停後自動回到待機畫面**：超過設定的閒置時間後自動結束投放，並會先檢查目前作用中的是否為本服務的接收器（`DefaultMediaReceiver` 或 `DashCast`），絕不干擾電視上正在播放的 Netflix、YouTube 或 Spotify 等其他 App。
 - **跨平台背景服務安裝工具**：內建 `service install` 指令，支援 **Linux（`systemd --user`）** 與 **macOS（`launchd`）**，另提供多架構 Linux Docker 映像檔。
 
@@ -117,7 +117,7 @@ roon-cover-display service uninstall
 - `ROON_DISPLAY_ROON_HOST`、`ROON_DISPLAY_ROON_PORT`、`ROON_DISPLAY_STATE_FILE`、`ROON_DISPLAY_SETTINGS_FILE`
 - `ROON_DISPLAY_CHROMECAST_NAME`、`ROON_DISPLAY_CHROMECAST_HOST`、`ROON_DISPLAY_CHROMECAST_PORT`
 - `ROON_DISPLAY_CAST_MODE`、`ROON_DISPLAY_WIDTH`、`ROON_DISPLAY_HEIGHT`、`ROON_DISPLAY_JPEG_QUALITY`
-- `ROON_DISPLAY_SHOW_PAUSED_BADGE`、`ROON_DISPLAY_SHOW_ZONE_NAME`、`ROON_DISPLAY_SHOW_PROGRESS_BAR`
+- `ROON_DISPLAY_SHOW_PAUSED_BADGE`、`ROON_DISPLAY_SHOW_ZONE_NAME`、`ROON_DISPLAY_SHOW_PROGRESS_BAR`、`ROON_DISPLAY_SHOW_QUEUE`
 - `ROON_DISPLAY_BIND_HOST`、`ROON_DISPLAY_PORT`、`ROON_DISPLAY_ADVERTISE_HOST`
 - `ROON_DISPLAY_IDLE_TIMEOUT`、`ROON_DISPLAY_DEBOUNCE`
 

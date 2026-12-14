@@ -63,6 +63,7 @@ class UiSettings:
     show_paused_badge: bool = True
     show_zone_name: bool = True
     show_progress_bar: bool = True
+    show_queue: bool = False
     idle_timeout_seconds: int = 60
 
     def to_values_dict(self) -> dict[str, Any]:
@@ -143,6 +144,7 @@ class UiSettings:
             show_paused_badge=cfg.display.show_paused_badge,
             show_zone_name=cfg.display.show_zone_name,
             show_progress_bar=cfg.display.show_progress_bar,
+            show_queue=cfg.display.show_queue,
             idle_timeout_seconds=int(round(cfg.lifecycle.idle_timeout_seconds)),
         )
 
@@ -178,6 +180,7 @@ class UiSettingsStore:
                 show_paused_badge=_parse_bool(data.get("show_paused_badge"), True),
                 show_zone_name=_parse_bool(data.get("show_zone_name"), True),
                 show_progress_bar=_parse_bool(data.get("show_progress_bar"), True),
+                show_queue=_parse_bool(data.get("show_queue"), False),
                 idle_timeout_seconds=max(
                     0, min(3600, int(data.get("idle_timeout_seconds", 60)))
                 ),
@@ -237,6 +240,9 @@ def build_settings_layout(
     )
     show_progress_bar = _parse_bool(
         incoming.get("show_progress_bar"), base.show_progress_bar
+    )
+    show_queue = _parse_bool(
+        incoming.get("show_queue"), base.show_queue
     )
 
     # Validate idle_timeout_seconds
@@ -402,6 +408,15 @@ def build_settings_layout(
         [
             {
                 "type": "dropdown",
+                "title": "Up Next Queue",
+                "values": [
+                    {"title": "Off", "value": False},
+                    {"title": "Inline", "value": True},
+                ],
+                "setting": "show_queue",
+            },
+            {
+                "type": "dropdown",
                 "title": "Paused Badge",
                 "values": [
                     {"title": "Yes", "value": True},
@@ -442,6 +457,7 @@ def build_settings_layout(
         show_paused_badge=show_paused_badge,
         show_zone_name=show_zone_name,
         show_progress_bar=show_progress_bar,
+        show_queue=show_queue,
         idle_timeout_seconds=max(0, min(3600, idle_int)),
     )
 

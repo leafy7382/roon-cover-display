@@ -151,6 +151,13 @@ def run(
             help="Cast rendering mode: 'web' (smooth DashCast + SSE partial updates) or 'image' (JPEG).",
         ),
     ] = None,
+    show_queue: Annotated[
+        bool | None,
+        typer.Option(
+            "--show-queue/--no-show-queue",
+            help="Show the Minimal Inline 'Up Next' queue below the track info.",
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Enable debug logging."),
@@ -171,6 +178,7 @@ def run(
         },
         "display": {
             "cast_mode": cast_mode,
+            "show_queue": show_queue,
         },
         "server": {
             "port": port,
@@ -227,6 +235,8 @@ def run(
             overrides["zone_name"] = zone.strip() or "*"
         if cast_mode is not None:
             overrides["cast_mode"] = cast_mode.strip().lower()
+        if show_queue is not None:
+            overrides["show_queue"] = show_queue
         if idle_timeout is not None:
             overrides["idle_timeout_seconds"] = int(round(idle_timeout))
         if overrides:
@@ -256,6 +266,7 @@ def run(
                     "show_paused_badge": initial_ui.show_paused_badge,
                     "show_zone_name": initial_ui.show_zone_name,
                     "show_progress_bar": initial_ui.show_progress_bar,
+                    "show_queue": initial_ui.show_queue,
                 }
             ),
             "lifecycle": cfg.lifecycle.model_copy(
@@ -328,6 +339,7 @@ def run(
                 "show_paused_badge": new_settings.show_paused_badge,
                 "show_zone_name": new_settings.show_zone_name,
                 "show_progress_bar": new_settings.show_progress_bar,
+                "show_queue": new_settings.show_queue,
             }
         )
         new_lifecycle_cfg = cfg.lifecycle.model_copy(
@@ -464,6 +476,7 @@ def run(
         roon_monitor.subscribe(
             controller.on_zone_snapshot,
             on_seek=controller.on_seek,
+            on_queue=controller.on_queue,
         )
 
         zone_desc = (
