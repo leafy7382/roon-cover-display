@@ -1,5 +1,7 @@
 # Roon Cover Display
 
+English | [繁體中文](README.zh-TW.md)
+
 Display the now-playing album art, blurred backdrop, and track metadata from a Roon zone on a Chromecast device on your local network.
 
 ## Features
