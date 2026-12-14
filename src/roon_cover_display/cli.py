@@ -32,12 +32,22 @@ from roon_cover_display.roon_settings import (
     UiSettings,
     UiSettingsStore,
 )
+from roon_cover_display.service import (
+    install_service,
+    service_status,
+    uninstall_service,
+)
 
 app = typer.Typer(
     name="roon-cover-display",
     help="Display the now-playing Roon album art and metadata on a LAN Chromecast device.",
     no_args_is_help=True,
 )
+service_app = typer.Typer(
+    help="Install, uninstall, or inspect the background user service (Linux systemd / macOS launchd).",
+    no_args_is_help=True,
+)
+app.add_typer(service_app, name="service")
 console = Console()
 
 
@@ -669,3 +679,60 @@ def preview(
         f"[green]Rendered preview:[/green] {out_path} "
         f"({cfg.display.width}x{cfg.display.height}, {len(jpeg) / 1024:.1f} KiB)"
     )
+
+
+@service_app.command("install")
+def service_install_cmd(
+    config_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Optional TOML config file path to pass to the background service.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Print the generated systemd unit or launchd plist without installing it.",
+        ),
+    ] = False,
+) -> None:
+    """Install and start roon-cover-display as a background user service."""
+    try:
+        res = install_service(config_path=config_file, dry_run=dry_run)
+    except Exception as err:
+        console.print(f"[red]Failed to install service:[/red] {err}")
+        raise typer.Exit(code=1) from err
+
+    console.print(f"[green]{res.message}[/green]")
+    if dry_run:
+        console.print(res.content)
+
+
+@service_app.command("uninstall")
+def service_uninstall_cmd(
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Show what would be removed without making changes."),
+    ] = False,
+) -> None:
+    """Stop and remove the background user service."""
+    try:
+        res = uninstall_service(dry_run=dry_run)
+    except Exception as err:
+        console.print(f"[red]Failed to uninstall service:[/red] {err}")
+        raise typer.Exit(code=1) from err
+    console.print(f"[green]{res.message}[/green]")
+
+
+@service_app.command("status")
+def service_status_cmd() -> None:
+    """Show the status of the installed background user service."""
+    try:
+        res = service_status()
+    except Exception as err:
+        console.print(f"[red]Failed to inspect service status:[/red] {err}")
+        raise typer.Exit(code=1) from err
+    console.print(res.message)

@@ -22,6 +22,13 @@ def test_cli_version_and_help() -> None:
     assert "run" in res_help.output
     assert "discover" in res_help.output
     assert "preview" in res_help.output
+    assert "service" in res_help.output
+
+
+def test_cli_service_install_dry_run() -> None:
+    res = runner.invoke(app, ["service", "install", "--dry-run"])
+    assert res.exit_code == 0, res.output
+    assert "roon_cover_display" in res.output
 
 
 def test_cli_preview_renders_valid_jpeg(tmp_path: Path) -> None:

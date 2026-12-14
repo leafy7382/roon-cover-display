@@ -1,0 +1,15 @@
+.git/
+.github/
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+dist/
+build/
+*.egg-info/
+config.toml
+roon_state.json
+settings.json
+*.jpg
+*.png
+tests/

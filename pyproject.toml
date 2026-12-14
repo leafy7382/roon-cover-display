@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,24 @@ name = "roon-cover-display"
 version = "0.1.0"
 description = "Display the now-playing Roon album art and track metadata on a LAN Chromecast device."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "leafy7382" },
+]
+keywords = ["roon", "chromecast", "album-art", "display", "dashcast", "audio"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+]
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
@@ -21,6 +39,11 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/leafy7382/roon-cover-display"
+Repository = "https://github.com/leafy7382/roon-cover-display"
+Issues = "https://github.com/leafy7382/roon-cover-display/issues"
 
 [project.scripts]
 roon-cover-display = "roon_cover_display.cli:app"
