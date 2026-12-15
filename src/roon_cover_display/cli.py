@@ -321,7 +321,7 @@ def run(
 
         cast_error: str | None = None
         try:
-            cast_display.reconfigure(new_cast_cfg)
+            cast_display.reconfigure(new_cast_cfg, connect=new_settings.enabled)
             frame_server.update_advertise_host(cast_display.device_ip)
         except Exception as err:
             cast_error = str(err)
@@ -354,10 +354,10 @@ def run(
                 force_refresh=True,
             )
 
-        if cast_error:
-            extension_services.set_status(f"Chromecast error: {cast_error}", is_error=True)
-        elif not new_settings.enabled:
+        if not new_settings.enabled:
             extension_services.set_status("Casting paused in Settings", is_error=False)
+        elif cast_error:
+            extension_services.set_status(f"Chromecast error: {cast_error}", is_error=True)
         elif not cast_display.is_configured:
             extension_services.set_status(
                 "Preview only — open Settings to select a Chromecast", is_error=False
@@ -425,12 +425,13 @@ def run(
         lifecycle_config=cfg.lifecycle,
         enabled=initial_ui.enabled,
         on_status=lambda msg, err: extension_services.set_status(msg, is_error=err),
+        get_zones=_get_live_zones,
     )
     controller_ref.append(controller)
 
     try:
         initial_cast_error: str | None = None
-        if cast_display.is_configured:
+        if initial_ui.enabled and cast_display.is_configured:
             try:
                 cast_display.connect()
             except Exception as err:
@@ -446,12 +447,12 @@ def run(
             f"(JPEG preview at {frame_server.preview_url})"
         )
 
-        if initial_cast_error:
+        if not initial_ui.enabled:
+            extension_services.set_status("Casting paused in Settings", is_error=False)
+        elif initial_cast_error:
             extension_services.set_status(
                 f"Chromecast error: {initial_cast_error}", is_error=True
             )
-        elif not initial_ui.enabled:
-            extension_services.set_status("Casting paused in Settings", is_error=False)
         elif not cast_display.is_configured:
             extension_services.set_status(
                 "Open Settings to choose a Chromecast device", is_error=False

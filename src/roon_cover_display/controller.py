@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from roon_cover_display.chromecast_client import RoonCastActiveError
 from roon_cover_display.config import DisplayConfig, LifecycleConfig
 from roon_cover_display.models import (
     PlaybackState,
@@ -94,6 +95,7 @@ class DisplayController:
         clock: Callable[[], float] = time.monotonic,
         enabled: bool = True,
         on_status: StatusCallback | None = None,
+        get_zones: Callable[[], Sequence[ZoneSnapshot]] | None = None,
     ) -> None:
         self._image_fetcher = image_fetcher
         self._frame_publisher = frame_publisher
@@ -104,6 +106,7 @@ class DisplayController:
         self._clock = clock
         self._enabled = enabled
         self._on_status = on_status
+        self._get_zones = get_zones
 
         self._cond = threading.Condition()
         self._stop_requested = False
@@ -134,6 +137,48 @@ class DisplayController:
         if not is_configured:
             return "Preview Only"
         return str(getattr(self._cast_target, "device_name", "Chromecast"))
+
+    def _is_target_used_by_roon(self, snapshot: ZoneSnapshot) -> bool:
+        """Return True when Roon is actively using the target Chromecast as a Cast app or zone."""
+        if not getattr(self._cast_target, "is_configured", True):
+            return False
+        if getattr(self._cast_target, "is_roon_app_active", False):
+            return True
+
+        target_name = str(getattr(self._cast_target, "device_name", "") or "").strip().lower()
+        if not target_name or target_name == "unconfigured":
+            return False
+
+        def _matches(snap: ZoneSnapshot) -> bool:
+            if snap.zone_name.strip().lower() == target_name:
+                return True
+            return any(out.strip().lower() == target_name for out in snap.output_names)
+
+        active_states = (PlaybackState.PLAYING, PlaybackState.LOADING)
+        if snapshot.state in active_states and _matches(snapshot):
+            return True
+
+        if self._get_zones is not None:
+            try:
+                for zone in self._get_zones():
+                    if zone.state in active_states and _matches(zone):
+                        return True
+            except Exception as err:
+                LOGGER.debug("Failed inspecting live Roon zones: %s", err)
+
+        return False
+
+    def _yield_to_roon_cast(self) -> None:
+        with self._cond:
+            self._is_casting = False
+            self._last_cast_key = None
+            self._idle_deadline = None
+        target = self._target_label()
+        LOGGER.info("Roon Cast is active on '%s'; yielding cover display", target)
+        self._report_status(
+            f"Roon Cast active on {target} — cover display yielded",
+            is_error=False,
+        )
 
     def update_settings(
         self,
@@ -287,7 +332,9 @@ class DisplayController:
             raw = self._queue_by_zone.get(snapshot.zone_id, ())
         return select_upcoming_queue_items(snapshot, raw)
 
-    def _render_and_cast_image(self, snapshot: ZoneSnapshot) -> None:
+    def _render_and_cast_image(
+        self, snapshot: ZoneSnapshot, *, launch_if_inactive: bool = True
+    ) -> bool:
         with self._cond:
             display_cfg = self._display_config
         upcoming, total_upcoming = self._upcoming_for_snapshot(snapshot)
@@ -312,9 +359,16 @@ class DisplayController:
             jpeg_bytes = self._render_fn(snapshot, cover_bytes, display_cfg)
         frame_url = self._frame_publisher.update_frame(jpeg_bytes)
         title = snapshot.track.title if snapshot.track and snapshot.track.title else "Now Playing"
+        if not launch_if_inactive:
+            update_if_active = getattr(self._cast_target, "update_image_if_active", None)
+            if callable(update_if_active):
+                return bool(update_if_active(frame_url, title=title))
         self._cast_target.display_image(frame_url, title=title)
+        return True
 
-    def _render_and_cast_web(self, snapshot: ZoneSnapshot) -> bool:
+    def _render_and_cast_web(
+        self, snapshot: ZoneSnapshot, *, launch_if_inactive: bool = True
+    ) -> bool:
         """Push partial JSON state over SSE and ensure DashCast is showing our web UI."""
         publish_web_state = getattr(self._frame_publisher, "publish_web_state", None)
         put_cover = getattr(self._frame_publisher, "put_cover", None)
@@ -374,23 +428,32 @@ class DisplayController:
             "queue_more_count": queue_more_count,
         }
         web_url = str(publish_web_state(payload))
-        ensure_web_display(web_url)
+        if launch_if_inactive:
+            ensure_web_display(web_url)
         return True
 
-    def _render_and_cast(self, snapshot: ZoneSnapshot) -> None:
+    def _render_and_cast(
+        self, snapshot: ZoneSnapshot, *, launch_if_inactive: bool = True
+    ) -> bool:
         with self._cond:
             cast_mode = self._display_config.cast_mode
 
         if cast_mode == "web":
             try:
-                if self._render_and_cast_web(snapshot):
-                    return
+                if self._render_and_cast_web(
+                    snapshot, launch_if_inactive=launch_if_inactive
+                ):
+                    return True
+            except RoonCastActiveError:
+                raise
             except Exception as err:
                 LOGGER.warning(
                     "Web/DashCast update failed (%s); falling back to Image (JPEG) mode",
                     err,
                 )
-        self._render_and_cast_image(snapshot)
+        return self._render_and_cast_image(
+            snapshot, launch_if_inactive=launch_if_inactive
+        )
 
     def _execute_idle_quit(self, *, report_ready: bool = True) -> None:
         with self._cond:
@@ -434,6 +497,10 @@ class DisplayController:
             return
 
         if state == PlaybackState.PLAYING:
+            if self._is_target_used_by_roon(snapshot):
+                self._yield_to_roon_cast()
+                return
+
             upcoming, _ = self._upcoming_for_snapshot(snapshot)
             key = snapshot.visual_key(
                 queue_items=upcoming, include_queue=display_cfg.show_queue
@@ -447,6 +514,9 @@ class DisplayController:
 
             try:
                 self._render_and_cast(snapshot)
+            except RoonCastActiveError:
+                self._yield_to_roon_cast()
+                return
             except Exception as err:
                 LOGGER.exception("Failed to render/cast playing frame: %s", err)
                 self._report_status(
@@ -484,6 +554,27 @@ class DisplayController:
             if not is_casting:
                 return
 
+            is_configured = getattr(self._cast_target, "is_configured", True)
+            if is_configured and self._is_target_used_by_roon(snapshot):
+                self._yield_to_roon_cast()
+                return
+
+            is_owned_active = getattr(self._cast_target, "is_owned_app_active", None)
+            if is_configured and is_owned_active is False:
+                with self._cond:
+                    self._is_casting = False
+                    self._last_cast_key = None
+                    self._idle_deadline = None
+                LOGGER.info(
+                    "Chromecast '%s' switched away from cover display; skipping paused update",
+                    self._target_label(),
+                )
+                self._report_status(
+                    f"Ready — waiting for playback ({self._target_label()})",
+                    is_error=False,
+                )
+                return
+
             timeout = lifecycle_cfg.idle_timeout_seconds
             if timeout <= 0:
                 self._execute_idle_quit()
@@ -506,9 +597,24 @@ class DisplayController:
                 )
                 if key != last_key:
                     try:
-                        self._render_and_cast(effective)
+                        still_active = self._render_and_cast(
+                            effective, launch_if_inactive=False
+                        )
+                        if not still_active:
+                            with self._cond:
+                                self._is_casting = False
+                                self._last_cast_key = None
+                                self._idle_deadline = None
+                            self._report_status(
+                                f"Ready — waiting for playback ({self._target_label()})",
+                                is_error=False,
+                            )
+                            return
                         with self._cond:
                             self._last_cast_key = key
+                    except RoonCastActiveError:
+                        self._yield_to_roon_cast()
+                        return
                     except Exception as err:
                         LOGGER.warning("Failed to update paused state: %s", err)
 

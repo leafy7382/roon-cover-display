@@ -266,6 +266,10 @@ def test_roon_extension_services_settings_and_status_protocol() -> None:
         "Changed",
         {"message": "Casting 'So What' → SONY XRM-65X90L", "is_error": False},
     )
+    # Identical consecutive status update is deduplicated (no redundant MOO frame)
+    count_before = len(continues)
+    svc.set_status("Casting 'So What' → SONY XRM-65X90L", is_error=False)
+    assert len(continues) == count_before
 
     svc.handle_status_request("get_status", 202, {})
     assert completes[-1] == (

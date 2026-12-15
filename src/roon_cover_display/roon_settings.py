@@ -537,6 +537,8 @@ class RoonExtensionServices:
     def set_status(self, message: str, *, is_error: bool = False) -> None:
         """Update the extension status shown in Roon Settings -> Extensions."""
         with self._lock:
+            if message == self._status_message and is_error == self._status_is_error:
+                return
             self._status_message = message
             self._status_is_error = is_error
             subs = list(self._status_subs.values())

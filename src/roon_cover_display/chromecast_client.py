@@ -19,8 +19,13 @@ from roon_cover_display.models import DiscoveredChromecast
 LOGGER = logging.getLogger(__name__)
 DEFAULT_MEDIA_RECEIVER_APP_ID = APP_MEDIA_RECEIVER  # "CC1AD845"
 DASHCAST_APP_ID = APP_DASHCAST  # "84912283"
+ROON_CAST_APP_ID = "6242A3BE"
 OWNED_RECEIVER_APP_IDS = frozenset({DEFAULT_MEDIA_RECEIVER_APP_ID, DASHCAST_APP_ID})
 PHOTO_METADATA_TYPE = 4
+
+
+class RoonCastActiveError(RuntimeError):
+    """Raised when Roon's own Chromecast app is active on the target device."""
 
 
 def _extract_discovered(cast: Any) -> DiscoveredChromecast:
@@ -115,12 +120,25 @@ class ChromecastDisplay:
                 return None
             return getattr(self._cast, "app_id", None)
 
-    def reconfigure(self, config: ChromecastConfig) -> None:
+    @property
+    def is_owned_app_active(self) -> bool:
+        with self._lock:
+            return self.active_app_id in OWNED_RECEIVER_APP_IDS
+
+    @property
+    def is_roon_app_active(self) -> bool:
+        with self._lock:
+            return self.active_app_id == ROON_CAST_APP_ID
+
+    def reconfigure(self, config: ChromecastConfig, *, connect: bool = True) -> None:
         """Switch target Chromecast live (quitting any owned session on the previous device)."""
         with self._lock:
             old_key = (self._config.friendly_name, self._config.host, self._config.port)
             new_key = (config.friendly_name, config.host, config.port)
-            if old_key == new_key and (self._cast is not None or not self.is_configured):
+            if connect and old_key == new_key and (self._cast is not None or not self.is_configured):
+                self._config = config
+                return
+            if not connect and old_key == new_key and self._cast is None:
                 self._config = config
                 return
 
@@ -131,7 +149,7 @@ class ChromecastDisplay:
             self._disconnect_only()
             self._config = config
 
-            if self.is_configured:
+            if connect and self.is_configured:
                 self.connect()
 
     def connect(self) -> None:
@@ -277,6 +295,10 @@ class ChromecastDisplay:
                 return
             if self._cast is None:
                 self.connect()
+            if self.active_app_id == ROON_CAST_APP_ID:
+                raise RoonCastActiveError(
+                    f"Roon Cast app ({ROON_CAST_APP_ID}) is active on '{self.device_name}'"
+                )
             if (
                 self.active_app_id == DASHCAST_APP_ID
                 and self._active_web_url == url
@@ -285,6 +307,8 @@ class ChromecastDisplay:
             try:
                 self._launch_dashcast_once(url)
                 return
+            except RoonCastActiveError:
+                raise
             except Exception as err:
                 LOGGER.warning(
                     "Failed launching DashCast on '%s' (%s); reconnecting and retrying once...",
@@ -292,6 +316,10 @@ class ChromecastDisplay:
                     err,
                 )
             self.reconnect()
+            if self.active_app_id == ROON_CAST_APP_ID:
+                raise RoonCastActiveError(
+                    f"Roon Cast app ({ROON_CAST_APP_ID}) is active on '{self.device_name}'"
+                )
             self._launch_dashcast_once(url)
 
     def display_image(self, url: str, title: str = "Now Playing") -> None:
@@ -302,13 +330,19 @@ class ChromecastDisplay:
                     "No Chromecast configured; frame available at preview URL %s", url
                 )
                 return
-            self._active_web_url = None
             if self._cast is None:
                 self.connect()
+            if self.active_app_id == ROON_CAST_APP_ID:
+                raise RoonCastActiveError(
+                    f"Roon Cast app ({ROON_CAST_APP_ID}) is active on '{self.device_name}'"
+                )
+            self._active_web_url = None
             try:
                 self._play_image_once(url, title)
                 LOGGER.info("Cast updated on '%s': %s (%s)", self.device_name, title, url)
                 return
+            except RoonCastActiveError:
+                raise
             except Exception as err:
                 LOGGER.warning(
                     "Failed to cast to '%s' (%s); reconnecting and retrying once...",
@@ -316,8 +350,28 @@ class ChromecastDisplay:
                     err,
                 )
             self.reconnect()
+            if self.active_app_id == ROON_CAST_APP_ID:
+                raise RoonCastActiveError(
+                    f"Roon Cast app ({ROON_CAST_APP_ID}) is active on '{self.device_name}'"
+                )
             self._play_image_once(url, title)
             LOGGER.info("Cast recovered on '%s': %s (%s)", self.device_name, title, url)
+
+    def update_image_if_active(self, url: str, title: str = "Now Playing") -> bool:
+        """Update the displayed JPEG only if DefaultMediaReceiver is already active."""
+        with self._lock:
+            if not self.is_configured:
+                return True
+            if self._cast is None or self.active_app_id != DEFAULT_MEDIA_RECEIVER_APP_ID:
+                LOGGER.debug(
+                    "Skipping passive image update on '%s': active app_id is %r",
+                    self.device_name,
+                    self.active_app_id,
+                )
+                return False
+            self._play_image_once(url, title)
+            LOGGER.info("Cast updated on '%s': %s (%s)", self.device_name, title, url)
+            return True
 
     def quit_if_active(self) -> bool:
         """Quit our active receiver (DefaultMediaReceiver or DashCast) without disturbing other apps."""

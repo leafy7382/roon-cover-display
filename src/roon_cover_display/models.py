@@ -74,6 +74,7 @@ class ZoneSnapshot:
     track: TrackInfo | None = None
     seek_position: int | None = None
     queue_items_remaining: int = 0
+    output_names: tuple[str, ...] = ()
 
     def visual_key(
         self,

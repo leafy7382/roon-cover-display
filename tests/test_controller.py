@@ -500,3 +500,135 @@ def test_minimal_inline_queue_updates_only_when_enabled() -> None:
         assert latest["queue_more_count"] == 2
     finally:
         ctrl.stop()
+
+
+def test_controller_yields_when_roon_uses_target_chromecast_or_roon_cast_active() -> None:
+    from roon_cover_display.chromecast_client import RoonCastActiveError
+
+    class GuardedCastTarget(FakeCastTarget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.device_name = "SONY XRM-65X90L"
+            self.is_configured = True
+            self.is_owned_app_active = False
+            self.is_roon_app_active = False
+            self.raise_roon_active = False
+            self.web_urls: list[str] = []
+
+        def ensure_web_display(self, url: str) -> None:
+            if self.raise_roon_active:
+                raise RoonCastActiveError("Roon Cast active")
+            self.is_owned_app_active = True
+            self.web_urls.append(url)
+
+    class WebPublisher(FakeFramePublisher):
+        def put_cover(self, image_key: str, _image_bytes: bytes) -> str:
+            return f"http://192.168.1.26:8765/cover/{image_key}.jpg"
+
+        def publish_web_state(self, _state: dict) -> str:
+            return "http://192.168.1.26:8765/"
+
+    live_zones: list[ZoneSnapshot] = []
+    statuses: list[tuple[str, bool]] = []
+    cast = GuardedCastTarget()
+    ctrl = DisplayController(
+        image_fetcher=FakeImageFetcher({"k1": b"ART"}),
+        frame_publisher=WebPublisher(),
+        cast_target=cast,
+        display_config=DisplayConfig(cast_mode="web"),
+        lifecycle_config=LifecycleConfig(idle_timeout_seconds=1.0, update_debounce_seconds=0.01),
+        render_fn=_fake_render,
+        on_status=lambda msg, err: statuses.append((msg, err)),
+        get_zones=lambda: live_zones,
+    )
+    ctrl.start()
+    try:
+        # 1. Active zone matches target Chromecast directly -> yields without casting
+        tv_snap = ZoneSnapshot(
+            zone_id="z_tv",
+            zone_name="SONY XRM-65X90L",
+            state=PlaybackState.PLAYING,
+            track=TrackInfo("Sonata", image_key="k1"),
+            output_names=("SONY XRM-65X90L",),
+        )
+        live_zones[:] = [tv_snap]
+        ctrl.on_zone_snapshot(tv_snap)
+        _wait_until(lambda: any("yielded" in m.lower() for m, _ in statuses))
+        assert cast.web_urls == []
+        assert cast.displayed == []
+        assert ctrl.is_casting is False
+        assert all(not err for _, err in statuses)
+
+        # 2. Another zone plays while target Chromecast raises RoonCastActiveError -> yields, NO JPEG fallback
+        live_zones[:] = []
+        cast.raise_roon_active = True
+        statuses.clear()
+        phone_snap = ZoneSnapshot(
+            zone_id="z_phone",
+            zone_name="Pixel 10",
+            state=PlaybackState.PLAYING,
+            track=TrackInfo("So What", image_key="k1"),
+            output_names=("Pixel 10",),
+        )
+        ctrl.on_zone_snapshot(phone_snap)
+        _wait_until(lambda: any("yielded" in m.lower() for m, _ in statuses))
+        assert cast.web_urls == []
+        assert cast.displayed == []
+        assert ctrl.is_casting is False
+        assert all(not err for _, err in statuses)
+    finally:
+        ctrl.stop()
+
+
+def test_paused_does_not_hijack_tv_when_external_app_replaced_cover_display() -> None:
+    class OwnedAwareCastTarget(FakeCastTarget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.device_name = "SONY XRM-65X90L"
+            self.is_configured = True
+            self.is_owned_app_active = True
+            self.is_roon_app_active = False
+
+        def update_image_if_active(self, url: str, title: str = "Now Playing") -> bool:
+            if not self.is_owned_app_active:
+                return False
+            self.display_image(url, title)
+            return True
+
+    cast = OwnedAwareCastTarget()
+    ctrl = DisplayController(
+        image_fetcher=FakeImageFetcher({"k1": b"ART"}),
+        frame_publisher=FakeFramePublisher(),
+        cast_target=cast,
+        display_config=DisplayConfig(cast_mode="image", show_paused_badge=True),
+        lifecycle_config=LifecycleConfig(idle_timeout_seconds=1.0, update_debounce_seconds=0.01),
+        render_fn=_fake_render,
+    )
+    ctrl.start()
+    try:
+        playing = ZoneSnapshot(
+            zone_id="z1",
+            zone_name="Pixel 10",
+            state=PlaybackState.PLAYING,
+            track=TrackInfo("Track 1", image_key="k1"),
+        )
+        ctrl.on_zone_snapshot(playing)
+        _wait_until(lambda: len(cast.displayed) == 1)
+        assert ctrl.is_casting is True
+
+        # Simulate TV switching away (e.g. Roon Cast app launching or YouTube opened)
+        cast.is_owned_app_active = False
+        paused = ZoneSnapshot(
+            zone_id="z1",
+            zone_name="Pixel 10",
+            state=PlaybackState.PAUSED,
+            track=TrackInfo("Track 1", image_key="k1"),
+        )
+        ctrl.on_zone_snapshot(paused)
+        _wait_until(lambda: ctrl.is_casting is False)
+        time.sleep(0.05)
+        # Must NOT have re-cast a paused frame onto the TV
+        assert len(cast.displayed) == 1
+        assert cast.quits == 0
+    finally:
+        ctrl.stop()

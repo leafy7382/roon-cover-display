@@ -12,7 +12,9 @@ from roon_cover_display.chromecast_client import (
     DASHCAST_APP_ID,
     DEFAULT_MEDIA_RECEIVER_APP_ID,
     PHOTO_METADATA_TYPE,
+    ROON_CAST_APP_ID,
     ChromecastDisplay,
+    RoonCastActiveError,
     discover_chromecasts,
 )
 from roon_cover_display.config import ChromecastConfig
@@ -291,4 +293,93 @@ def test_ensure_web_display_force_relaunches_stale_dashcast_session(monkeypatch)
 
     assert fake_cast.started_apps == [DASHCAST_APP_ID]
     assert load_calls == [("http://192.168.1.26:8765/", True)]
+    display.close()
+
+
+def test_display_image_and_web_yield_when_roon_cast_app_active(monkeypatch) -> None:
+    from roon_cover_display import chromecast_client
+
+    fake_cast = _FakeCast(app_id=ROON_CAST_APP_ID)
+    connect_calls = 0
+    load_calls: list[str] = []
+
+    class _FakeDashCastController:
+        def load_url(self, url: str, **_kw: Any) -> None:
+            load_calls.append(url)
+
+    monkeypatch.setattr(chromecast_client, "DashCastController", _FakeDashCastController)
+
+    def _from_host(_h: Any, **_kw: Any) -> _FakeCast:
+        nonlocal connect_calls
+        connect_calls += 1
+        return fake_cast
+
+    display = ChromecastDisplay(
+        ChromecastConfig(host="192.168.1.209"),
+        get_chromecast_from_host_fn=_from_host,
+    )
+    display.connect()
+    assert display.is_roon_app_active is True
+    assert display.is_owned_app_active is False
+
+    with pytest.raises(RoonCastActiveError):
+        display.display_image("http://192.168.1.26:8765/frame/1.jpg", title="So What")
+    with pytest.raises(RoonCastActiveError):
+        display.ensure_web_display("http://192.168.1.26:8765/")
+
+    assert connect_calls == 1  # never reconnected/retried
+    assert fake_cast.started_apps == []
+    assert fake_cast.media_controller.calls == []
+    assert load_calls == []
+    display.close()
+
+
+def test_update_image_if_active_never_launches_or_hijacks_other_apps() -> None:
+    fake_cast = _FakeCast(app_id=DEFAULT_MEDIA_RECEIVER_APP_ID)
+    display = ChromecastDisplay(
+        ChromecastConfig(host="192.168.1.209"),
+        get_chromecast_from_host_fn=lambda _h, **_kw: fake_cast,
+    )
+    display.connect()
+    assert display.is_owned_app_active is True
+    assert display.update_image_if_active("http://192.168.1.26:8765/frame/1.jpg", "Paused") is True
+    assert len(fake_cast.media_controller.calls) == 1
+    assert fake_cast.started_apps == []
+
+    # Simulate TV transitioning to ambient (None) or Roon Cast app -> passive update skips cleanly
+    for app_id in (None, ROON_CAST_APP_ID, "233637DE"):
+        fake_cast.app_id = app_id
+        assert display.update_image_if_active("http://192.168.1.26:8765/frame/2.jpg", "Paused") is False
+
+    assert len(fake_cast.media_controller.calls) == 1
+    assert fake_cast.started_apps == []
+    display.close()
+
+
+def test_reconfigure_connect_false_skips_connection_until_reenabled() -> None:
+    fake_cast = _FakeCast(friendly_name="SONY XRM-65X90L", host="192.168.1.209")
+    connect_calls = 0
+
+    def _from_host(_h: Any, **_kw: Any) -> _FakeCast:
+        nonlocal connect_calls
+        connect_calls += 1
+        return fake_cast
+
+    cfg = ChromecastConfig(host="192.168.1.209")
+    display = ChromecastDisplay(cfg, get_chromecast_from_host_fn=_from_host)
+
+    # Disabled reconfigure while disconnected does not attempt a network connection
+    display.reconfigure(cfg, connect=False)
+    assert connect_calls == 0
+
+    # Enabling later connects to the same config
+    display.reconfigure(cfg, connect=True)
+    assert connect_calls == 1
+    assert display.active_app_id == DEFAULT_MEDIA_RECEIVER_APP_ID
+
+    # Disabling while connected quits owned session and disconnects without reconnecting
+    display.reconfigure(cfg, connect=False)
+    assert fake_cast.quit_calls == 1
+    assert fake_cast.disconnected is True
+    assert connect_calls == 1
     display.close()

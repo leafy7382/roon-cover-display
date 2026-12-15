@@ -166,6 +166,15 @@ def parse_zone_snapshot(zone_id: str, zone_data: Mapping[str, Any]) -> ZoneSnaps
         else 0
     )
 
+    output_names: list[str] = []
+    raw_outputs = zone_data.get("outputs")
+    if isinstance(raw_outputs, list):
+        for output in raw_outputs:
+            if isinstance(output, Mapping):
+                out_name = str(output.get("display_name") or "").strip()
+                if out_name and out_name not in output_names:
+                    output_names.append(out_name)
+
     return ZoneSnapshot(
         zone_id=str(zone_id),
         zone_name=display_name,
@@ -173,6 +182,7 @@ def parse_zone_snapshot(zone_id: str, zone_data: Mapping[str, Any]) -> ZoneSnaps
         track=track,
         seek_position=seek_position,
         queue_items_remaining=queue_items_remaining,
+        output_names=tuple(output_names),
     )
 
 
@@ -474,9 +484,13 @@ class _ExtensionRoonWebSocket(RoonApiWebSocket):
     """RoonApiWebSocket subclass adding UTF-8 MOO support for settings and status services."""
 
     def __init__(
-        self, host: str, extension_services: RoonExtensionServices | None = None
+        self,
+        host: str,
+        extension_services: RoonExtensionServices | None = None,
+        on_close_callback: Callable[[], None] | None = None,
     ) -> None:
         self._extension_services = extension_services
+        self._on_close_callback = on_close_callback
         self._send_lock = threading.Lock()
         super().__init__(host)
         if self._extension_services is not None:
@@ -561,6 +575,11 @@ class _ExtensionRoonWebSocket(RoonApiWebSocket):
     ) -> None:
         if self._extension_services is not None:
             self._extension_services.clear_subscriptions()
+        if self._on_close_callback is not None:
+            try:
+                self._on_close_callback()
+            except Exception as err:
+                LOGGER.debug("Error in WebSocket close callback: %s", err)
         super().on_close(w_socket, close_status_code, close_msg)
 
     def on_message(self, w_socket: Any, message: Any = None) -> None:
@@ -619,8 +638,12 @@ class _ExtensionRoonApi(RoonApi):
         port: int,
         blocking_init: bool = True,
         extension_services: RoonExtensionServices | None = None,
+        on_disconnect: Callable[[], None] | None = None,
+        on_registered: Callable[[], None] | None = None,
     ) -> None:
         self._extension_services = extension_services
+        self._on_disconnect = on_disconnect
+        self._on_registered = on_registered
         super().__init__(appinfo, token, host, port, blocking_init=blocking_init)
 
     def _server_setup(self, host: str, port: int) -> None:
@@ -629,7 +652,9 @@ class _ExtensionRoonApi(RoonApi):
         self._host = host
         self._port = port
         self._roonsocket = _ExtensionRoonWebSocket(
-            ws_address, extension_services=self._extension_services
+            ws_address,
+            extension_services=self._extension_services,
+            on_close_callback=self._on_disconnect,
         )
         self._roonsocket.register_connected_callback(self._socket_connected)
         self._roonsocket.register_registered_calback(self._server_registered)
@@ -642,6 +667,10 @@ class _ExtensionRoonApi(RoonApi):
         LOGGER.debug("Connection with Roon WebSocket (re)created.")
         self.ready = False
         self._volume_controls_request_id = None
+        # Clear cached zone/output dictionaries on reconnect so zones that vanished
+        # during a Roon Core restart do not linger as stale entries.
+        self._zones = {}
+        self._outputs = {}
         appinfo = self._appinfo.copy()
         appinfo["required_services"] = [SERVICE_TRANSPORT, SERVICE_BROWSE]
         appinfo["provided_services"] = (
@@ -652,6 +681,14 @@ class _ExtensionRoonApi(RoonApi):
         if self._token:
             appinfo["token"] = self._token
         self._roonsocket.send_request(f"{SERVICE_REGISTRY}/register", appinfo)
+
+    def _server_registered(self, reginfo: dict[str, Any]) -> None:
+        if self._on_registered is not None:
+            try:
+                self._on_registered()
+            except Exception as err:
+                LOGGER.debug("Error in Roon registered callback: %s", err)
+        super()._server_registered(reginfo)
 
     def _get_zones(self) -> dict[str, Any]:
         if not self.ready:
@@ -692,6 +729,7 @@ class RoonMonitor:
         self._on_snapshot: Callable[[ZoneSnapshot], None] | None = None
         self._on_queue: Callable[[str, list[QueueItem]], None] | None = None
         self._queue_zone_id: str | None = None
+        self._queue_socket: Any | None = None
         self._queue_items: list[QueueItem] = []
         self._known_zone_names: tuple[str, ...] = ()
         self._lock = threading.RLock()
@@ -781,6 +819,8 @@ class RoonMonitor:
                 port,
                 blocking_init=use_blocking_init,
                 extension_services=self._extension_services,
+                on_disconnect=self._reset_queue_subscription,
+                on_registered=self._reset_queue_subscription,
             )
 
         start = time.monotonic()
@@ -890,20 +930,29 @@ class RoonMonitor:
         if on_snapshot is not None and self._roon is not None and not self._closed:
             self._emit_current(on_snapshot)
 
+    def _reset_queue_subscription(self) -> None:
+        """Clear cached queue subscription state when the Roon WebSocket drops or reconnects."""
+        with self._lock:
+            self._queue_zone_id = None
+            self._queue_socket = None
+            self._queue_items = []
+
     def _ensure_queue_subscription(self, zone_id: str | None) -> None:
         """Keep a single subscribe_queue subscription aligned with the active zone."""
+        roonsocket = getattr(self._roon, "_roonsocket", None) if self._roon is not None else None
         with self._lock:
             on_queue = self._on_queue
             prev_zone = self._queue_zone_id
+            prev_socket = self._queue_socket
         if on_queue is None or self._roon is None or self._closed:
             return
 
         target_zid = zone_id or None
-        if target_zid == prev_zone:
+        same_socket = roonsocket is prev_socket
+        if target_zid == prev_zone and same_socket:
             return
 
-        roonsocket = getattr(self._roon, "_roonsocket", None)
-        if prev_zone is not None and roonsocket is not None:
+        if prev_zone is not None and roonsocket is not None and same_socket:
             try:
                 roonsocket.unsubscribe(SERVICE_TRANSPORT, "queue")
             except Exception as err:
@@ -911,6 +960,7 @@ class RoonMonitor:
 
         with self._lock:
             self._queue_zone_id = target_zid
+            self._queue_socket = roonsocket if target_zid is not None else None
             self._queue_items = []
 
         if target_zid is None:
@@ -973,6 +1023,7 @@ class RoonMonitor:
             self._on_snapshot = on_snapshot
             self._on_queue = on_queue
             self._queue_zone_id = None
+            self._queue_socket = None
             self._queue_items = []
             self._known_zone_names = tuple(z.zone_name for z in self.list_zones())
 

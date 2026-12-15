@@ -93,6 +93,7 @@ def test_find_zone_by_name_case_insensitive_and_grouped_output() -> None:
     grouped = find_zone_by_name(zones, "living room")
     assert grouped is not None
     assert grouped.zone_id == "z1"
+    assert grouped.output_names == ("Living Room", "Kitchen")
     assert grouped.track is not None
     assert grouped.track.title == "Grouped Track"
 
@@ -461,4 +462,61 @@ def test_apply_queue_message_snapshot_and_incremental_changes() -> None:
     assert [i.queue_item_id for i in patched] == [11, 12]
     assert patched[1].title == "Track C"
     assert patched[1].image_key == "k3"
+
+
+def test_roon_monitor_resubscribes_queue_after_websocket_reconnect(tmp_path: Path) -> None:
+    fake_discovery = _FakeDiscovery([("192.168.1.26", 9330)])
+
+    class _FakeSocket:
+        def __init__(self) -> None:
+            self.subscribes: list[tuple[str, str, dict[str, Any] | None]] = []
+            self.unsubscribes: list[tuple[str, str]] = []
+
+        def subscribe(
+            self, service: str, endpoint: str, callback: Any, opt_data: dict[str, Any] | None = None
+        ) -> None:
+            self.subscribes.append((service, endpoint, opt_data))
+
+        def unsubscribe(self, service: str, endpoint: str) -> None:
+            self.unsubscribes.append((service, endpoint))
+
+    class _ReconnectableApi(_FakeRoonApi):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._roonsocket = _FakeSocket()
+
+    created: list[_ReconnectableApi] = []
+
+    def _factory(*args: Any, **kwargs: Any) -> _ReconnectableApi:
+        api = _ReconnectableApi(*args, **kwargs)
+        created.append(api)
+        return api
+
+    cfg = RoonConfig(zone_name="", state_file=tmp_path / "roon_state.json")
+    monitor = RoonMonitor(
+        cfg,
+        discovery_factory=lambda _cid: fake_discovery,
+        api_factory=_factory,
+    )
+    try:
+        monitor.connect()
+        api = created[0]
+        sock1 = api._roonsocket
+        monitor.subscribe(lambda _snap: None, on_queue=lambda _zid, _items: None)
+        assert len(sock1.subscribes) == 1
+        assert sock1.subscribes[0][1] == "queue"
+        assert sock1.subscribes[0][2]["zone_or_output_id"] == "z1"
+
+        # Simulate Roon Core restart replacing _roonsocket while the same zone remains active
+        sock2 = _FakeSocket()
+        api._roonsocket = sock2
+        api.emit("zones_changed", ["z1"])
+
+        # Must subscribe queue on the new socket without trying to unsubscribe on it
+        assert sock2.unsubscribes == []
+        assert len(sock2.subscribes) == 1
+        assert sock2.subscribes[0][1] == "queue"
+        assert sock2.subscribes[0][2]["zone_or_output_id"] == "z1"
+    finally:
+        monitor.close()
 
